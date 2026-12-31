@@ -8,7 +8,7 @@ import httpx
 
 from core import guest
 from core.paths import data_dir
-from core.session import SessionState
+from core.session import SessionState, _targets_status
 from core.store import Document
 
 
@@ -209,6 +209,29 @@ def test_an_unparseable_default_device_is_ignored(monkeypatch):
     monkeypatch.setenv("DEFAULT_OUTPUT_DEVICE", "bogus:Nope")
     guest.seed_default_target()
     assert guest.default_target() is None
+
+
+def test_a_guest_with_nothing_active_reports_its_default_speaker(monkeypatch):
+    # The renderer only dispatches through connect when a target is active,
+    # so the guest default has to show up in /status itself — see
+    # core/session.py's _targets_status.
+    _guest_env(monkeypatch)
+    monkeypatch.setattr(guest, "default_target", lambda: {"type": "sonos", "name": "Wohnzimmer"})
+
+    session = SessionState(session_id="guest-1")
+
+    assert _targets_status(session) == [
+        {"name": "Wohnzimmer", "type": "sonos", "volume": None, "muted": None}
+    ]
+
+
+def test_without_guest_mode_the_reported_targets_stay_empty(monkeypatch):
+    monkeypatch.delenv("GUEST_MODE", raising=False)
+    monkeypatch.setattr(guest, "default_target", lambda: {"type": "sonos", "name": "Wohnzimmer"})
+
+    session = SessionState(session_id="guest-2")
+
+    assert _targets_status(session) == []
 
 
 async def test_a_server_level_key_falls_back_to_the_first_user(monkeypatch):

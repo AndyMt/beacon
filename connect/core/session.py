@@ -932,6 +932,19 @@ def _targets_status(session: SessionState) -> list[dict]:
                 "device_repeat": st.device_repeat.get(key),
             }
         )
+    if not targets and guest.enabled():
+        # A guest deployment reports its DEFAULT_OUTPUT_DEVICE speaker as
+        # the active target while nothing plays anywhere: the renderer only
+        # dispatches through connect when a target is active
+        # (stores/playback/transport.ts's isActive), and without one a
+        # guest play would land local in the browser with the speaker never
+        # involved (core/guest.py's DEFAULT_OUTPUT_DEVICE). An active
+        # delivery keeps reporting itself instead.
+        default = guest.default_target()
+        if default:
+            targets.append(
+                {"name": default["name"], "type": default["type"], "volume": None, "muted": None}
+            )
     return targets
 
 

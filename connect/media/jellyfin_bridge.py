@@ -386,12 +386,15 @@ def _map_all(mapper: Callable[[dict], dict], items: list[dict]) -> list[dict]:
 # ── Jellyfin HTTP helper ─────────────────────────────────────────────────────
 
 
-def _jf_params(media: JellyfinClient, params: dict | None) -> dict:
+def _jf_params(media: JellyfinClient, params: dict | None, keep_user: bool = False) -> dict:
     """The query for one bridge call: the key's own parameters, the call's,
     and no userId at all for a server-level key — Jellyfin 12 narrows such
-    a key's queries to nothing once a UserId is attached (live 2026-12-31)."""
+    a key's queries to nothing once a UserId is attached (live 2026-12-31).
+    keep_user keeps the UserId on: /Playlists/{id}/Items answers a
+    server-level key with a 400 without one, but in the playlist's own
+    order with it (live 2026-12-31)."""
     query = {**media.auth_params(), **{k: v for k, v in (params or {}).items() if v is not None}}
-    if getattr(media, "api_key_server_level", False):
+    if getattr(media, "api_key_server_level", False) and not keep_user:
         query.pop("userId", None)
         query.pop("UserId", None)
         # Filters=IsPlayed is a user-scoped query: a server-level key meets
@@ -408,6 +411,7 @@ async def _jf_request(
     path: str,
     params: dict | None = None,
     json_body: dict | None = None,
+    keep_user: bool = False,
 ) -> dict:
     client = _get_client()
     url = f"{media.internal_url}{path}"
@@ -420,7 +424,7 @@ async def _jf_request(
             # An API-key login on the servers that take the key only as a
             # query parameter (Jellyfin 12, see JellyfinClient.auth_params())
             # needs it here too: auth_headers() alone carries nothing for it.
-            params=_jf_params(media, params),
+            params=_jf_params(media, params, keep_user=keep_user),
             json=json_body,
         )
         response.raise_for_status()
@@ -446,8 +450,8 @@ async def _jf_request(
     return response.json() if response.content else {}
 
 
-async def _jf_get(media: JellyfinClient, path: str, **params: str) -> dict:
-    return await _jf_request("GET", media, path, params=params)
+async def _jf_get(media: JellyfinClient, path: str, keep_user: bool = False, **params: str) -> dict:
+    return await _jf_request("GET", media, path, params=params, keep_user=keep_user)
 
 
 async def _jf_get_items(media: JellyfinClient, item_id: str = "", **params: str) -> dict:
@@ -1024,26 +1028,17 @@ async def get_playlists(_params: dict, media: JellyfinClient) -> dict:
 async def get_playlist(params: dict, media: JellyfinClient) -> dict:
     playlist_id = params["id"]
     item = await _jf_get_items(media, quote_id(playlist_id))
-    # ParentId on /Items for an API-key login, whose Playlists/{id}/Items
-    # answers 400 (see _jf_get_items()); the direct form for a token login.
-    if media.api_key:
-        songs = await _jf_get(
-            media,
-            "/Items",
-            ParentId=quote_id(playlist_id),
-            # Playlist children sit one level under the playlist, which
-            # /Items?ParentId= only returns with Recursive (live 2026-12-31).
-            Recursive="true",
-            userId=media.user_id,
-            Fields=_SONG_LIST_FIELDS,
-        )
-    else:
-        songs = await _jf_get(
-            media,
-            f"/Playlists/{quote_id(playlist_id)}/Items",
-            userId=media.user_id,
-            Fields=_SONG_LIST_FIELDS,
-        )
+    # The playlist's own order lives only in /Playlists/{id}/Items;
+    # /Items?ParentId= returns the children in Jellyfin's default order.
+    # A server-level API key meets a 400 on this route without a UserId
+    # (live 2026-12-31), so keep_user keeps media.user_id attached.
+    songs = await _jf_get(
+        media,
+        f"/Playlists/{quote_id(playlist_id)}/Items",
+        userId=media.user_id,
+        Fields=_SONG_LIST_FIELDS,
+        keep_user=True,
+    )
     playlist = _map_playlist(item)
     playlist["entry"] = _map_all(_map_song, songs.get("Items", []))
     return {"playlist": playlist}

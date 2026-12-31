@@ -286,6 +286,11 @@ export default defineComponent({
      * record the server does not have yet (first run after this change) is
      * pushed up, so existing users are not shown the dialog again. */
     async showAutoIfNeeded() {
+      // A guest deployment gets no dialog of its own: a guest has no account
+      // of its own for the seen-version record to stand behind, so the
+      // auto-open would fire on every launch. Settings' "What's new?" still
+      // opens it on request (the emitter's openReleaseNotes).
+      if (this.authStore.isGuest) return
       const seenLocally = window.localStorage.getItem(this.storageKey) === this.appVersion
       let seenRemotely = false
       let fetched = false

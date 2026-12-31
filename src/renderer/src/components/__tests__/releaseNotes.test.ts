@@ -237,4 +237,20 @@ describe('what is new on login', () => {
     expect(pushSettings).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+
+  it('stays closed for a guest deployment, which has no seen-version record of its own', async () => {
+    fetchSettings.mockResolvedValue({})
+    const wrapper = mountNotes()
+    const vm = wrapper.vm as unknown as LoginVm & {
+      authStore: { authenticated: boolean; health: Record<string, boolean> | null }
+    }
+    vm.authStore.health = { guest_mode: true, guest_authenticated: true }
+
+    await logIn(vm)
+
+    expect(vm.visible).toBe(false)
+    expect(fetchSettings).not.toHaveBeenCalled()
+    expect(pushSettings).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })

@@ -868,6 +868,47 @@ def test_get_playlist_includes_entries(client, jellyfin_session, monkeypatch):
     ]
 
 
+def test_get_playlist_with_server_level_api_key_keeps_userid_and_playlist_order(
+    client, reset_state, monkeypatch
+):
+    """Guest mode logs in with a server-level API key (core/guest.py), for
+    which _jf_params() strips UserId from every query. /Playlists/{id}/Items
+    answers such a key with a 400 without it (live 2026-12-31), but in the
+    playlist's own order with it — /Items?ParentId= would return Jellyfin's
+    default order instead, so the route and the kept UserId are both
+    asserted here."""
+    session = SessionState(DEFAULT_SESSION_ID)
+    session.media = JellyfinClient(
+        "http://proxy:9180",
+        user_id="u1",
+        internal_url="http://jf:8096",
+        api_key="key123",
+        api_key_as_param=True,
+        api_key_server_level=True,
+    )
+    session.authenticated = True
+    session_registry._sessions[DEFAULT_SESSION_ID] = session
+    fake_client, calls = _fake_jf_client(
+        {
+            "/Items?Ids=p1": {"Items": [{"Id": "p1", "Name": "Road Trip", "RunTimeTicks": 0}]},
+            "/Playlists/p1/Items": {"Items": [{"Id": "s1", "Name": "Song", "RunTimeTicks": 0}]},
+        }
+    )
+    monkeypatch.setattr(jellyfin_bridge, "_get_client", lambda: fake_client)
+
+    r = client.get("/rest/getPlaylist.view?id=p1")
+    assert r.status_code == 200
+    playlist = r.json()["subsonic-response"]["playlist"]
+    assert playlist["id"] == "p1"
+    assert [e["id"] for e in playlist["entry"]] == ["s1"]
+    songs_calls = [c for c in calls if c[1].endswith("/Playlists/p1/Items")]
+    assert len(songs_calls) == 1
+    params = songs_calls[0][2]
+    assert params.get("UserId", params.get("userId")) == "u1"
+    assert params["ApiKey"] == "key123"
+    assert not any(c[1].endswith("/Items") and "ParentId" in (c[2] or {}) for c in calls)
+
+
 def test_create_playlist_sends_name_and_ids(client, jellyfin_session, monkeypatch):
     fake_client, calls = _fake_jf_client()
     monkeypatch.setattr(jellyfin_bridge, "_get_client", lambda: fake_client)
