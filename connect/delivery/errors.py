@@ -24,6 +24,8 @@ import logging
 
 from soco.exceptions import SoCoUPnPException
 
+from core.log_redaction import redact
+
 logger = logging.getLogger("connect.delivery.errors")
 
 #: The device understood the request and refused what it was handed - a
@@ -234,12 +236,13 @@ def delivery_error_response(error: BaseException, target: object) -> dict:
     key plus the fields the message needs) so the frontend tells them apart
     the same way — see services/connect/types.ts.
 
-    `detail` is the library's own text, unchanged. It is never the whole
-    message shown, only ever the technical line under it: a listener needs
-    to know their speaker refused the station, and someone debugging needs
-    to know it said 800."""
+    `detail` is the library's own text, with API keys masked
+    (core/log_redaction.py — the key this process holds never reaches the
+    screen). It is never the whole message shown, only ever the technical
+    line under it: a listener needs to know their speaker refused the
+    station, and someone debugging needs to know it said 800."""
     reason = classify_delivery_error(error)
-    detail = str(error).strip() or type(error).__name__
+    detail = redact(str(error).strip()) or type(error).__name__
     logger.info(f"[delivery] {target!r} failed: reason={reason} detail={detail}")
     return {
         "error": "delivery_failed",

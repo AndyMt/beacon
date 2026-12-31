@@ -217,7 +217,12 @@ export default {
     canManage(): boolean {
       return (
         !!this.playlist &&
-        canManagePlaylist(this.playlist, this.authStore.username, this.authStore.capabilities)
+        canManagePlaylist(
+          this.playlist,
+          this.authStore.username,
+          this.authStore.capabilities,
+          this.authStore.isGuest,
+        )
       )
     },
     /** Navidrome lets only the owner change the rules. */

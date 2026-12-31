@@ -189,3 +189,65 @@ describe('DefaultLayout back/forward arrows', () => {
     })
   })
 })
+
+describe('DefaultLayout for guests', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  /** A guest session's /health (connect/core/guest.py): no login of this
+   * device's own, so the rail shows the guest scope only. */
+  function guestHealth() {
+    return {
+      ffmpeg: true,
+      navidrome_configured: true,
+      server_lock: null,
+      session_server_type: 'jellyfin',
+      session_server_software: '',
+      guest_mode: true,
+      guest_authenticated: true,
+      default_output_device: { type: 'sonos', name: 'Wohnzimmer' },
+    }
+  }
+
+  const linksOf = (wrapper: Awaited<ReturnType<typeof mountLayout>>) =>
+    wrapper
+      .findAll('.v-navigation-drawer .v-list-item')
+      .map((item) => item.attributes('href'))
+      .filter((href): href is string => href !== undefined)
+
+  it('lists the places a guest may use, and none of the administration', async () => {
+    useAuthStore().serverType = 'jellyfin'
+    useAuthStore().health = guestHealth()
+    useExternalSourceStore().sources = [
+      { id: 'tube', name: 'Tube', icon: 'mdi-earth' } as ExternalSource,
+    ]
+
+    const links = linksOf(await mountLayout())
+
+    expect(links).toContain('/playlists')
+    expect(links).toContain('/')
+    expect(links).not.toContain('/settings')
+    expect(links).not.toContain('/radio')
+    expect(links).not.toContain('/favorites')
+    expect(links.some((href) => href.startsWith('/external/'))).toBe(false)
+  })
+
+  it('keeps them for a session with a real login', async () => {
+    useAuthStore().serverType = 'jellyfin'
+    useAuthStore().health = {
+      ffmpeg: true,
+      navidrome_configured: true,
+      server_lock: null,
+      session_server_type: 'jellyfin',
+      session_server_software: '',
+    }
+
+    const links = linksOf(await mountLayout())
+
+    expect(links).toContain('/settings')
+    expect(links).toContain('/radio')
+    expect(links).toContain('/favorites')
+  })
+})

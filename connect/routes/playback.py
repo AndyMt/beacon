@@ -11,11 +11,12 @@ from typing import Any, Literal, NamedTuple
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
-from core import cast_permissions, equalizer, loudness, mix_cast, replay_gain, server_away
+from core import cast_permissions, equalizer, guest, loudness, mix_cast, replay_gain, server_away
 from core.auth import require_token
 from core.cast_position import start_position_sync
 from core.claims import claims
 from core.local_mixes import SongEntry
+from core.log_redaction import redact
 from core.mix_cast import SongHint, TransitionSettings, transitions_on
 from core.mix_engine import MixEngine
 from core.playlist_url import resolve_stream_url
@@ -457,7 +458,7 @@ async def _find_track(
         if await server_away.is_away(session, track_id):
             found = await _play_instead(session, req, queue_index)
         if found is None:
-            return {"error": f"Track not found: {e}"}
+            return {"error": f"Track not found: {redact(str(e))}"}
         queue_index, track = found
         req = req.model_copy(update={"start_position": 0.0, "gain": _gain_of(session, req, track)})
     return req, queue_index, track
@@ -654,6 +655,14 @@ async def play_tracks(
             return found
         req, queue_index, track = found
 
+        if guest.enabled() and not req.targets and not req.target_name and not req.target_type:
+            # A guest play that names no device lands on the stored default
+            # speaker (core/guest.py's DEFAULT_OUTPUT_DEVICE) instead of
+            # becoming a target-less local play nobody can hear.
+            default = guest.default_target()
+            if default:
+                req.target_type, req.target_name = default["type"], default["name"]
+
         target = resolve_target(
             req.targets,
             req.target_name,
@@ -734,10 +743,14 @@ async def play_tracks(
             # for a position it has no reason to have. /resume starts its
             # own pair when it actually dispatches.
             logger.info(f"[play] Paused — {target} holds the track without playing it")
+            if guest.enabled():
+                guest.remember_target(req.targets, req.target_name, req.target_type)
             await session.event_bus.broadcast(build_status_dict(session))
             return {"status": "paused", "stream_url": url}
 
         start_position_sync(session, target)
+        if guest.enabled():
+            guest.remember_target(req.targets, req.target_name, req.target_type)
         await session.event_bus.broadcast(build_status_dict(session))
         return {"status": "playing", "stream_url": url}
 
@@ -972,6 +985,13 @@ async def play_url(
     if not req.url.lower().startswith(("http://", "https://")):
         return {"error": "Only http:// and https:// radio URLs are supported"}
 
+    if guest.enabled() and not req.targets and not req.target_name and not req.target_type:
+        # Same default speaker as /play (core/guest.py): a guest's radio
+        # lands on it without anybody picking one first.
+        default = guest.default_target()
+        if default:
+            req.target_type, req.target_name = default["type"], default["name"]
+
     target = resolve_target(
         req.targets,
         req.target_name,
@@ -1166,6 +1186,8 @@ async def play_url(
         # than poll the same device again (core/cast_position.py's
         # _tracked_for_radio()).
         start_position_sync(session, target)
+        if guest.enabled():
+            guest.remember_target(req.targets, req.target_name, req.target_type)
         await session.event_bus.broadcast(build_status_dict(session))
         return {"status": "playing", "url": url}
 

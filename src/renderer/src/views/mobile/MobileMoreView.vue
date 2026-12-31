@@ -20,7 +20,10 @@
     <!-- Only pages here: the equalizer, a dialog about what is playing,
        - is in Now Playing's toolbar. -->
     <v-list class="mobile-more__list" bg-color="transparent">
+      <!-- Party, settings: outside a guest's scope, and connect refuses the
+       - writes they would need anyway (connect/core/guest.py's gate). -->
       <v-list-item
+        v-if="!authStore.isGuest"
         prepend-icon="mdi-party-popper"
         :base-color="partyStore.enabled ? 'primary' : undefined"
         :title="$t('party.title')"
@@ -44,7 +47,12 @@
         append-icon="mdi-chevron-right"
         to="/stats"
       />
-      <v-list-item prepend-icon="mdi-cog-outline" :title="$t('nav.settings')" to="/settings">
+      <v-list-item
+        v-if="!authStore.isGuest"
+        prepend-icon="mdi-cog-outline"
+        :title="$t('nav.settings')"
+        to="/settings"
+      >
         <template #append>
           <v-badge
             v-if="updateStore.unseen"
@@ -90,6 +98,9 @@ export default {
       return this.partyStore.hostedHere ? this.partyStore.connectedGuests : 0
     },
     listenItems(): { to: string; icon: string; title: string }[] {
+      // Radio and the external sources: outside a guest's scope, and the
+      // source list is account configuration (see the template's gate note).
+      if (this.authStore.isGuest) return []
       const radio = this.authStore.capabilities.internetRadio
         ? [{ to: '/m/radio', icon: 'mdi-radio', title: this.$t('nav.radio') }]
         : []

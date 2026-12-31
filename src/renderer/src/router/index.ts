@@ -284,6 +284,13 @@ function withoutCapability(to: RouteLocationNormalizedGeneric): RouteLocationRaw
 // instead of leaving it a (imperfect but functional) desktop view rendered
 // inside the mobile shell.
 function afterAuth(to: RouteLocationNormalizedGeneric): true | RouteLocationRaw {
+  const authStore = useAuthStore()
+  // Guest deployments hide the administration places entirely (their nav
+  // entries are gone with them) — this is the backstop for a direct URL or
+  // a bookmark landing here anyway, same reasoning as CAPABILITY_ROUTES.
+  if (authStore.isGuest && (to.name === 'settings' || to.name === 'tools')) {
+    return { name: 'home' }
+  }
   const requiredCapability = typeof to.name === 'string' ? CAPABILITY_ROUTES[to.name] : undefined
   if (requiredCapability && !authStoreCapabilityOk(requiredCapability)) {
     return withoutCapability(to)
@@ -334,12 +341,20 @@ router.beforeEach(async (to, from) => {
     // cold start. Any later visit is a logout or a failed restore, which
     // must not loop.
     if (from !== START_LOCATION || authStore.authenticated) return true
-    return (await restoreOnce()) ? loginRedirect(to) : true
+    if (await restoreOnce()) return loginRedirect(to)
+    // A guest deployment needs no login of its own (connect/core/guest.py)
+    // — tried after the saved login, so a real account still wins.
+    return (await authStore.adoptGuest()) ? loginRedirect(to) : true
   }
 
   if (authStore.authenticated) return afterAuth(to)
 
   if (await restoreOnce()) return afterAuth(to)
+
+  // No saved login: a guest deployment signs this device in without one
+  // (stores/auth.ts's adoptGuest()). Where there is none, or its key is
+  // dead, this falls through to the login screen — the fail-open direction.
+  if (await authStore.adoptGuest()) return afterAuth(to)
 
   return { name: 'login', query: { redirect: to.fullPath } }
 })

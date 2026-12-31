@@ -190,3 +190,61 @@ describe('the router auth guard', () => {
     expect(router.currentRoute.value.query).toEqual({ favorites: '1' })
   })
 })
+
+describe('a guest deployment', () => {
+  /** What connect's /health answers once its API-key login works
+   * (connect/core/guest.py) — the guest session needs no /config of its
+   * own, so the guard adopts it instead of sending anyone to /login. */
+  function guestHealth() {
+    return {
+      ffmpeg: true,
+      navidrome_configured: true,
+      server_lock: null,
+      session_server_type: 'jellyfin',
+      session_server_software: '',
+      guest_mode: true,
+      guest_authenticated: true,
+      default_output_device: null,
+    }
+  }
+
+  it('signs in without a login when connect has a working guest login', async () => {
+    const router = await freshRouter()
+    const auth = useAuthStore()
+    auth.authenticated = false
+    vi.spyOn(auth, 'restore').mockResolvedValue(false)
+    vi.spyOn(auth, 'adoptGuest').mockImplementation(async () => {
+      auth.health = guestHealth()
+      auth.authenticated = true
+      return true
+    })
+
+    await router.push('/playlists')
+
+    expect(router.currentRoute.value.name).toBe('playlists')
+  })
+
+  it('still falls back to the login screen when the guest key is dead', async () => {
+    const router = await freshRouter()
+    const auth = useAuthStore()
+    auth.authenticated = false
+    vi.spyOn(auth, 'restore').mockResolvedValue(false)
+    vi.spyOn(auth, 'adoptGuest').mockResolvedValue(false)
+
+    await router.push('/playlists')
+
+    expect(router.currentRoute.value.name).toBe('login')
+    expect(router.currentRoute.value.query.redirect).toBe('/playlists')
+  })
+
+  it('keeps a guest out of the administration places', async () => {
+    const router = await freshRouter()
+    const auth = useAuthStore()
+    auth.authenticated = true
+    auth.health = guestHealth()
+
+    await router.push('/settings')
+
+    expect(router.currentRoute.value.name).toBe('home')
+  })
+})

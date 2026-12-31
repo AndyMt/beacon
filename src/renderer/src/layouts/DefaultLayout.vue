@@ -90,7 +90,10 @@
             prepend-icon="mdi-tools"
             :title="$t('nav.tools')"
           />
-          <v-list-item to="/settings" :title="$t('nav.settings')">
+          <!-- Not for guests: connect refuses the administration writes from
+           - a guest session anyway (connect/core/guest.py's gate), and a
+           - Settings page full of refused controls is worse than none. -->
+          <v-list-item v-if="!authStore.isGuest" to="/settings" :title="$t('nav.settings')">
             <!-- A newer Beacon is out and Settings, which says so, hasn't
              - been opened since. Deliberately this quiet: releases come
              - often, and none of them needs anyone to act right away. -->
@@ -265,21 +268,28 @@ export default {
           { to: '/songs', icon: 'mdi-music-note', title: this.$t('nav.songs') },
           { to: '/genres', icon: 'mdi-tag-multiple', title: this.$t('nav.genres') },
           { to: '/playlists', icon: 'mdi-playlist-play', title: this.$t('nav.playlists') },
-          capabilities.favorites
+          // Favourites are a write to the media server (star.view) — a guest
+          // would only ever meet the refusal (connect/core/guest.py's gate).
+          capabilities.favorites && !this.authStore.isGuest
             ? { to: '/favorites', icon: 'mdi-heart', title: this.$t('nav.favorites') }
             : null,
         ],
-        [
-          capabilities.internetRadio
-            ? { to: '/radio', icon: 'mdi-radio', title: this.$t('nav.radio') }
-            : null,
-          // One per external source, named and drawn as it was set up.
-          ...this.externalSourceStore.sources.map((source) => ({
-            to: `/external/${source.id}`,
-            icon: source.icon,
-            title: source.name,
-          })),
-        ],
+        // Radio, the external sources, and their management: outside a
+        // guest's scope (playlists, search, playback, casting), and the
+        // source list is account configuration.
+        this.authStore.isGuest
+          ? []
+          : [
+              capabilities.internetRadio
+                ? { to: '/radio', icon: 'mdi-radio', title: this.$t('nav.radio') }
+                : null,
+              // One per external source, named and drawn as it was set up.
+              ...this.externalSourceStore.sources.map((source) => ({
+                to: `/external/${source.id}`,
+                icon: source.icon,
+                title: source.name,
+              })),
+            ],
         [
           capabilities.playHistoryStats
             ? { to: '/stats', icon: 'mdi-chart-box-outline', title: this.$t('nav.stats') }

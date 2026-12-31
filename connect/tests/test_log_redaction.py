@@ -68,3 +68,25 @@ def test_a_url_percent_encoded_inside_another_url_is_masked_too():
 )
 def test_ordinary_log_lines_pass_through_unchanged(line):
     assert redact(line) == line
+
+
+def test_a_known_api_key_is_replaced_wherever_it_shows_up(monkeypatch):
+    # Not in a query-string spelling — a bare key in the message, the way a
+    # media server can echo one back.
+    monkeypatch.setattr("core.log_redaction.known_api_keys", lambda: ["GUESTKEY123456"])
+
+    line = redact("the key GUESTKEY123456 was refused by jf:8096")
+
+    assert "GUESTKEY123456" not in line
+    assert "ooooooooo" in line
+
+
+def test_values_shorter_than_a_key_are_left_alone(monkeypatch):
+    from core import api_keys, guest
+
+    # Everything a key could come from holds nothing long enough to be one.
+    monkeypatch.setattr(api_keys, "get", lambda service: "abc123")
+    monkeypatch.setattr(guest, "api_key", lambda: "")
+    monkeypatch.setattr(guest, "login", lambda: None)
+
+    assert redact("error abc123 here") == "error abc123 here"

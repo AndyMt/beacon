@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from core import (
     cast_permissions,
     client_cert,
+    guest,
     linked_servers,
     login_access,
     login_addresses,
@@ -494,6 +495,12 @@ async def health(session: SessionState = Depends(get_session)):
         "session_library_beside": (
             session.authenticated and media_login.is_own_library_url(session.account_server_url)
         ),
+        # Guest mode (core/guest.py): the flag for the renderer to hide the
+        # login screen with, whether the API-key login it would stand on
+        # actually works, and the speaker an unattended play lands on.
+        "guest_mode": guest.enabled(),
+        "guest_authenticated": guest.login() is not None,
+        "default_output_device": guest.default_target(),
     }
 
 

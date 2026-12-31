@@ -40,6 +40,7 @@ from core import (
     audiomuse,
     client_cert,
     data_migration,
+    guest,
     local_mixes,
     mdns,
     media_gate,
@@ -406,6 +407,15 @@ async def lifespan(_: FastAPI):
     client_cert.check_at_startup()
     _warn_about_retired_settings()
 
+    # Guest mode (core/guest.py): the API-key login every session starts out
+    # on, and the speaker an unattended play lands on. Fails open — a
+    # missing or dead key leaves the normal login in place, never a lockout.
+    try:
+        await guest.bootstrap()
+        guest.seed_default_target()
+    except Exception:
+        logger.exception("[guest] Startup failed — guest mode off for this run")
+
     logger.info("⏳ Waiting for /config (media server credentials)")
 
     discovery_task = asyncio.create_task(_periodic_discovery())
@@ -498,6 +508,62 @@ app = FastAPI(
 # Who is asking, home network or outside, for the cast permission check
 # (core/client_origin.py).
 app.add_middleware(ClientOriginMiddleware)
+# Guest mode's 403 gate (core/guest.py's gate_active()), added before
+# CORSMiddleware below so it sits inside it: the last middleware added is
+# the outermost, and a refusal CORSMiddleware has seen still carries the
+# CORS headers a browser needs to read it.
+_GUEST_MUTATING_ALLOWED = frozenset(
+    {
+        # Playback control and speaker handling — the guest scope.
+        "/play",
+        "/play-url",
+        "/pause",
+        "/resume",
+        "/seek",
+        "/stop",
+        "/queue",
+        "/preview",
+        "/preview/end",
+        "/device-formats",
+        "/equalizers",
+        "/volume",
+        "/device-volume",
+        "/device-repeat-off",
+        "/device-stop",
+        "/join",
+        "/claim",
+        # The read-only batch fetch the guest UI's covers ride on.
+        "/cover-art/batch",
+        # The login itself, so a missing/dead key fails open to a normal
+        # login instead of locking everybody out (core/guest.py).
+        "/config",
+        "/jellyfin/login",
+        "/jellyfin/quickconnect/initiate",
+        "/jellyfin/quickconnect/connect",
+    }
+)
+
+
+@app.middleware("http")
+async def _guest_gate(request: Request, call_next):
+    """403 on mutating routes outside the guest set, while guest mode has a
+    verified login to stand behind. Defense in depth: the guest UI never
+    offers a write, and a hand-crafted one meets a refusal — the media
+    server itself stays untouched either way."""
+    if (
+        guest.gate_active()
+        and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and request.url.path not in _GUEST_MUTATING_ALLOWED
+    ):
+        logger.info(f"[guest] Refused {request.method} {request.url.path} — guest mode")
+        return JSONResponse(
+            status_code=403,
+            content={"error": "Guest mode — this endpoint is disabled"},
+            headers=_cors_headers(request),
+        )
+    return await call_next(request)
+
+
 _ALLOWED_ORIGIN_REGEX = r"http://localhost(:[0-9]+)?"
 # Electron's file:// page and the dev servers on localhost are the only
 # cross-origin callers; the Docker build is same-origin behind nginx, and

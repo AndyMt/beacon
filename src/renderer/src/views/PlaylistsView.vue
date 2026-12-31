@@ -7,7 +7,7 @@
           filteredPlaylists.length === 1 ? $t('playlists.playlist1') : $t('playlists.playlistsN')
         }}
       </template>
-      <template v-if="authStore.capabilities.emptyPlaylistCreation" #actions>
+      <template v-if="authStore.capabilities.emptyPlaylistCreation && !authStore.isGuest" #actions>
         <div class="detail-header__actions-row">
           <!-- Always offered: Deezer and ListenBrainz need no setup. -->
           <v-btn

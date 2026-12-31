@@ -118,6 +118,9 @@ def build_client(
     machine_identifier: str = "",
     internal_url: str = "",
     access: dict | None = None,
+    api_key: str = "",
+    api_key_as_param: bool = False,
+    api_key_server_level: bool = False,
 ) -> JellyfinClient | PlexClient | SubsonicClient:
     """The client for one login. `internal_url` is where connect reaches the
     server if that is not `url`; for the server people sign in to, see
@@ -125,7 +128,10 @@ def build_client(
     own discovery, which already prefers a local connection.
 
     `access` is for a login page in front of `url` (core/media_gate.py); an
-    internal address lies behind it and needs none."""
+    internal address lies behind it and needs none. `api_key` for a Jellyfin
+    login made with an API key instead of a token (core/guest.py) — it
+    travels the way that Jellyfin generation takes it, `api_key_as_param`
+    saying which."""
     server_type = server_type.lower()
     if server_type == "plex":
         return PlexClient(url, token=credential, machine_identifier=machine_identifier)
@@ -139,6 +145,9 @@ def build_client(
             token=credential,
             user_id=user_id,
             internal_url=internal_url,
+            api_key=api_key,
+            api_key_as_param=api_key_as_param,
+            api_key_server_level=api_key_server_level,
         )
     else:
         media = SubsonicClient(url, credential=credential, internal_url=internal_url)
@@ -151,12 +160,22 @@ def capture(media: MediaClient) -> dict:
     access = getattr(media, "access", None)
     extra = {"access": access} if access else {}
     if isinstance(media, JellyfinClient):
+        extra_key = (
+            {
+                "api_key": media.api_key,
+                "api_key_as_param": media.api_key_as_param,
+                "api_key_server_level": media.api_key_server_level,
+            }
+            if media.api_key
+            else {}
+        )
         return {
             "server_type": "jellyfin",
             "url": media.base_url,
             "credential": media.token,
             "user_id": media.user_id,
             **extra,
+            **extra_key,
         }
     if isinstance(media, PlexClient):
         return {
@@ -183,6 +202,9 @@ def client_for(login: dict, internal_url: str = "") -> MediaClient:
         login.get("machine_identifier", ""),
         internal_url=internal_url,
         access=login.get("access"),
+        api_key=login.get("api_key", ""),
+        api_key_as_param=login.get("api_key_as_param", False),
+        api_key_server_level=login.get("api_key_server_level", False),
     )
 
 

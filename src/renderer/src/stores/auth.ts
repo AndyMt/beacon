@@ -128,13 +128,23 @@ export const useAuthStore = defineStore('auth', {
   }),
 
   getters: {
+    /** Signed in to a guest deployment: connect authenticated itself with
+     * its API key (connect/core/guest.py), so this device needs no login of
+     * its own — see adoptGuest(). False wherever the key is missing or dead,
+     * which is the fail-open direction: the normal login stays. */
+    isGuest(state): boolean {
+      return state.health?.guest_mode === true && state.health?.guest_authenticated === true
+    },
     /** What the connected server can actually do — see
      * services/capabilities.ts. Views should check this instead of
      * comparing serverType directly. */
     capabilities(state): ServerCapabilities {
       return capabilitiesFor(
         state.serverType,
-        state.isAdmin,
+        // A guest is never an administrator, whatever the key's own rights
+        // are: the guest UI hides the administration places rather than
+        // offering controls the backend's guest gate would refuse.
+        this.isGuest ? false : state.isAdmin,
         state.health?.session_server_software ?? null,
       )
     },
@@ -577,6 +587,39 @@ export const useAuthStore = defineStore('auth', {
 
     async refreshHealth(): Promise<void> {
       this.health = await getHealth()
+    },
+
+    /** Signs this device in without a login of its own: a guest deployment
+     * (connect/core/guest.py) authenticated with an API key at startup and
+     * keeps that login for every session, server-side — so there is nothing
+     * to type and nothing to POST. Returns false, leaving the normal login
+     * in place, wherever health does not say guest mode has a working login
+     * (the fail-open direction) or health cannot be read at all. */
+    async adoptGuest(): Promise<boolean> {
+      try {
+        const health = await getHealth()
+        if (!health.guest_mode || !health.guest_authenticated) return false
+        await this.loadConnectDefaults()
+        this.health = health
+        // Guest mode is Jellyfin-only by construction (the backend's own
+        // bootstrap requires SERVER_TYPE=jellyfin), and /health's own
+        // session_server_type agrees once the session is attached.
+        this.serverType = 'jellyfin'
+        this.username = ''
+        // A session id of its own, stable across restarts so the queue and
+        // the device claims survive a reload — derived from a fixed marker
+        // instead of a login, which is all there is to derive it from.
+        this.sessionId = computeConnectSessionId({
+          url: '',
+          serverType: 'jellyfin',
+          userId: '',
+          username: 'guest',
+        })
+        this.authenticated = true
+        return true
+      } catch {
+        return false
+      }
     },
 
     /** Reads saved credentials from the encrypted store — falling back to,

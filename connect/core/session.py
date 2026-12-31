@@ -19,7 +19,7 @@ from fastapi import Header, HTTPException, Query
 from delivery import BaseDelivery, DeliveryManager
 from media import MediaClient, SubsonicClient
 
-from . import icy_metadata, local_mixes, radio_ads, radio_history, title_match
+from . import guest, icy_metadata, local_mixes, radio_ads, radio_history, title_match
 from .claims import claims, is_remote
 from .device_volume import pushes_volume
 from .local_address import on_default_address
@@ -688,7 +688,12 @@ async def get_session(
     x_connect_session: str | None = Header(default=None),
     session: str | None = Query(default=None),
 ) -> SessionState:
-    return await registry.get_or_create(x_connect_session or session or DEFAULT_SESSION_ID)
+    st = await registry.get_or_create(x_connect_session or session or DEFAULT_SESSION_ID)
+    # A guest deployment's login needs no /config of its own (core/guest.py):
+    # every session starts out on the stored API-key login, which is what
+    # makes a restart or a new browser not a login form again.
+    guest.attach(st)
+    return st
 
 
 async def require_authenticated_session(
@@ -706,6 +711,17 @@ async def require_authenticated_session(
     LAN devices."""
     session_id = x_connect_session or session or DEFAULT_SESSION_ID
     existing = registry.get(session_id)
+    if existing is not None and not existing.authenticated:
+        # The guest login of a guest deployment counts as this session's
+        # login (core/guest.py's attach(), same as get_session does).
+        guest.attach(existing)
+    if existing is None and guest.login() is not None:
+        # A guest deployment's login belongs to every session, including
+        # ones connect has not met yet: create it here so a route behind
+        # this dependency sees it authenticated, the way get_session()
+        # would have. Nothing is created on a deployment without one.
+        existing = await registry.get_or_create(session_id)
+        guest.attach(existing)
     if existing is None or not existing.authenticated:
         raise HTTPException(
             status_code=401,

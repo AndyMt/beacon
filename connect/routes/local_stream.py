@@ -63,6 +63,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from core import hls
 from core.auth import require_token
 from core.ffmpeg import FFMPEG_BIN
+from core.log_redaction import redact
 from core.session import SessionState, require_authenticated_session
 from core.streamer import (
     FLAC_FRAME_SAMPLES,
@@ -366,7 +367,7 @@ async def _resolve_source(session: SessionState, track_id: str) -> str | JSONRes
         return await asyncio.to_thread(session.media.get_stream_url, track_id)
     except Exception as e:
         logger.warning(f"[local-stream] Could not resolve track {track_id}: {e}")
-        return JSONResponse({"error": f"Track not available: {e}"}, status_code=502)
+        return JSONResponse({"error": f"Track not available: {redact(str(e))}"}, status_code=502)
 
 
 @router.get("/stream/local/{track_id}/info")

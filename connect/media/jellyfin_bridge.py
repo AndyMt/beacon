@@ -386,6 +386,22 @@ def _map_all(mapper: Callable[[dict], dict], items: list[dict]) -> list[dict]:
 # ── Jellyfin HTTP helper ─────────────────────────────────────────────────────
 
 
+def _jf_params(media: JellyfinClient, params: dict | None) -> dict:
+    """The query for one bridge call: the key's own parameters, the call's,
+    and no userId at all for a server-level key — Jellyfin 12 narrows such
+    a key's queries to nothing once a UserId is attached (live 2026-12-31)."""
+    query = {**media.auth_params(), **{k: v for k, v in (params or {}).items() if v is not None}}
+    if getattr(media, "api_key_server_level", False):
+        query.pop("userId", None)
+        query.pop("UserId", None)
+        # Filters=IsPlayed is a user-scoped query: a server-level key meets
+        # a 400 on it (live 2026-12-31), so the "recently played" sort
+        # degrades to unfiltered rather than erroring the whole section.
+        if "IsPlayed" in query.get("Filters", ""):
+            query.pop("Filters", None)
+    return query
+
+
 async def _jf_request(
     method: str,
     media: JellyfinClient,
@@ -401,7 +417,10 @@ async def _jf_request(
             method,
             url,
             headers=media.auth_headers(),
-            params={k: v for k, v in (params or {}).items() if v is not None},
+            # An API-key login on the servers that take the key only as a
+            # query parameter (Jellyfin 12, see JellyfinClient.auth_params())
+            # needs it here too: auth_headers() alone carries nothing for it.
+            params=_jf_params(media, params),
             json=json_body,
         )
         response.raise_for_status()
@@ -436,6 +455,15 @@ async def _jf_get_items(media: JellyfinClient, item_id: str = "", **params: str)
     generations answer: 10.9 moved these off /Users/{userId}/Items to
     /Items?userId= and marked the old form obsolete, and 12 dropped it from
     the API altogether. `item_id` must already be quote_id()'d."""
+    # An API-key login meets a 400 on /Items/{id} (Jellyfin 12 rejects the
+    # key on every item-scoped route); the collection form with Ids= answers
+    # it. A token login is unaffected and keeps the direct form.
+    if item_id and getattr(media, "api_key", ""):
+        data = await _jf_get(media, "/Items", Ids=item_id, userId=media.user_id, **params)
+        items = data.get("Items") or []
+        if not items:
+            raise RuntimeError(f"Jellyfin has no item {item_id}")
+        return items[0]
     path = f"/Items/{item_id}" if item_id else "/Items"
     return await _jf_get(media, path, userId=media.user_id, **params)
 
@@ -975,18 +1003,47 @@ async def get_playlists(_params: dict, media: JellyfinClient) -> dict:
         Recursive="true",
         Fields="DateCreated,DateLastMediaAdded,CanDelete",
     )
+    playlists = data.get("Items", [])
+    # Jellyfin 12 names no ChildCount on a playlist item, so the overview
+    # would claim zero songs for all of them; one narrow query per
+    # playlist carries the real TotalRecordCount.
+    if playlists and not any("ChildCount" in item for item in playlists) and media.api_key:
+        counts = await asyncio.gather(
+            *(
+                _jf_get(media, "/Items", ParentId=item["Id"], Recursive="true", Limit="1")
+                for item in playlists
+            ),
+            return_exceptions=True,
+        )
+        for item, count in zip(playlists, counts):
+            if isinstance(count, dict):
+                item["ChildCount"] = count.get("TotalRecordCount", 0)
     return {"playlists": {"playlist": _map_all(_map_playlist, data.get("Items", []))}}
 
 
 async def get_playlist(params: dict, media: JellyfinClient) -> dict:
     playlist_id = params["id"]
     item = await _jf_get_items(media, quote_id(playlist_id))
-    songs = await _jf_get(
-        media,
-        f"/Playlists/{quote_id(playlist_id)}/Items",
-        userId=media.user_id,
-        Fields=_SONG_LIST_FIELDS,
-    )
+    # ParentId on /Items for an API-key login, whose Playlists/{id}/Items
+    # answers 400 (see _jf_get_items()); the direct form for a token login.
+    if media.api_key:
+        songs = await _jf_get(
+            media,
+            "/Items",
+            ParentId=quote_id(playlist_id),
+            # Playlist children sit one level under the playlist, which
+            # /Items?ParentId= only returns with Recursive (live 2026-12-31).
+            Recursive="true",
+            userId=media.user_id,
+            Fields=_SONG_LIST_FIELDS,
+        )
+    else:
+        songs = await _jf_get(
+            media,
+            f"/Playlists/{quote_id(playlist_id)}/Items",
+            userId=media.user_id,
+            Fields=_SONG_LIST_FIELDS,
+        )
     playlist = _map_playlist(item)
     playlist["entry"] = _map_all(_map_song, songs.get("Items", []))
     return {"playlist": playlist}

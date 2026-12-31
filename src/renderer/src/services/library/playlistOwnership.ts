@@ -20,6 +20,11 @@ export function canManagePlaylist(
   playlist: Playlist,
   username: string,
   capabilities: Pick<ServerCapabilities, 'playlistAdmin'>,
+  /** A guest session (connect/core/guest.py) never manages: it has no
+   * account of its own, and the empty username below would otherwise
+   * match a playlist Jellyfin names no owner for. */
+  isGuest = false,
 ): boolean {
+  if (isGuest) return false
   return (capabilities.playlistAdmin && !serverOf(playlist.id)) || isOwnedBy(playlist, username)
 }

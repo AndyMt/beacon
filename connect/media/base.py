@@ -8,6 +8,7 @@ backend can stay agnostic about which music server is behind /config.
 
 import dataclasses
 import functools
+import re
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -26,13 +27,23 @@ def subsonic_envelope(result: dict) -> JSONResponse:
     )
 
 
+# The key travels as a query parameter, so a failed call's exception
+# message carries it — and those messages are what the UI shows. The
+# parameter's value goes out as ooooooo instead (requested 2026-12-31).
+_KEY_IN_MESSAGE = re.compile(r"(?i)(api_key=|apikey=)([^&\s\"\']+)")
+
+
+def redact_api_key(message: str) -> str:
+    return _KEY_IN_MESSAGE.sub(r"\1ooooooo", message)
+
+
 def subsonic_error(code: int, message: str) -> JSONResponse:
     return JSONResponse(
         {
             "subsonic-response": {
                 "status": "failed",
                 "version": _SUBSONIC_API_VERSION,
-                "error": {"code": code, "message": message},
+                "error": {"code": code, "message": redact_api_key(message)},
             }
         }
     )

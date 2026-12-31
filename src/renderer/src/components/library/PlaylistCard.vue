@@ -247,7 +247,7 @@ export default {
     /** Same rule as PlaylistDetailView.vue's own edit/delete buttons. */
     canManage(): boolean {
       const auth = useAuthStore()
-      return canManagePlaylist(this.playlist, auth.username, auth.capabilities)
+      return canManagePlaylist(this.playlist, auth.username, auth.capabilities, auth.isGuest)
     },
     meta(): string {
       const ago = this.playlist.changed

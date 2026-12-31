@@ -147,11 +147,26 @@ class JellyfinClient:
         token: str = "",
         user_id: str = "",
         internal_url: str = "",
+        api_key: str = "",
+        api_key_as_param: bool = False,
+        api_key_server_level: bool = False,
     ):
         self.base_url = url.rstrip("/")
         self.internal_url = (internal_url or url).rstrip("/")
         self.token = token
         self.user_id = user_id
+        # A login made with an API key instead of a username/password (see
+        # core/guest.py): the key is the credential. `api_key_as_param` for
+        # the servers that take it only as the ApiKey query parameter (12,
+        # see get_stream_url's comment); without it, 10.x takes it as the
+        # X-Emby-Token header instead.
+        self.api_key = api_key
+        self.api_key_as_param = bool(api_key) and api_key_as_param
+        # A dashboard API key on Jellyfin 12 is server-level: it carries no
+        # user, and attaching a UserId to its queries narrows them to
+        # nothing (observed live 2026-12-31: 0 albums with one, 3 without).
+        # The bridge drops the parameter for these; see _jf_params().
+        self.api_key_server_level = bool(api_key) and api_key_server_level
         # The user's music libraries as {"id", "name"}, filled by
         # media/jellyfin_bridge.py on the first musicFolderId it has to check
         # and kept for the session instead of a lookup per scoped call.
@@ -163,6 +178,14 @@ class JellyfinClient:
         self.linked: dict = {}
 
     def _auth_header(self) -> dict:
+        if self.api_key and not self.token:
+            # The identification-only header, plus the key where this
+            # generation takes it as one (10.x; 12 reads it from the query
+            # instead, see auth_params()).
+            header = _client_auth_header()
+            if not self.api_key_as_param:
+                header["X-Emby-Token"] = self.api_key
+            return header
         if not self.token:
             return {}
         # The token travels in the same MediaBrowser Authorization header the
@@ -183,9 +206,21 @@ class JellyfinClient:
         Jellyfin endpoints this class itself has no method for."""
         return self._auth_header()
 
+    def auth_params(self) -> dict:
+        """The API key as a query parameter, for the servers that refuse the
+        header form and read only this one (Jellyfin 12: `ApiKey`, and the
+        lowercase `api_key` answers 401 there — see get_stream_url()). Empty
+        whenever the key travels as the X-Emby-Token header instead."""
+        return {"ApiKey": self.api_key} if self.api_key_as_param else {}
+
     def _get(self, path: str, **params) -> dict:
         url = f"{self.internal_url}{path}"
-        response = http_client.get(url, headers=self._auth_header(), params=params, timeout=10)
+        response = http_client.get(
+            url,
+            headers=self._auth_header(),
+            params={**self.auth_params(), **params},
+            timeout=10,
+        )
         response.raise_for_status()
         return json_answer(response)
 
@@ -196,7 +231,19 @@ class JellyfinClient:
         # /Items/{id}?userId=, not /Users/{id}/Items/{id}: Jellyfin 10.9
         # marked the user-scoped form obsolete and 12 removed it. quote() on
         # the id for the same reason get_stream_url() below does it.
-        item = self._get(f"/Items/{quote(track_id, safe='')}", userId=self.user_id)
+        # /Items/{id} answers 400 to an API key on Jellyfin 12 (every
+        # item-scoped route does); the collection form with Ids= answers
+        # it. A token login keeps the direct form (see jellyfin_bridge).
+        if self.api_key:
+            items = (
+                self._get("/Items", Ids=quote(track_id, safe=""), userId=self.user_id).get("Items")
+                or []
+            )
+            if not items:
+                raise RuntimeError(f"Jellyfin has no track {track_id}")
+            item = items[0]
+        else:
+            item = self._get(f"/Items/{quote(track_id, safe='')}", userId=self.user_id)
         artists = item.get("Artists") or []
         return Track(
             id=item["Id"],
@@ -252,10 +299,18 @@ class JellyfinClient:
         # generations share none: 10.x reads `api_key`, 12 reads `ApiKey`
         # (case-insensitively, but the underscore keeps them apart) and
         # rejects the old name outright. A header would avoid the duplication,
-        # but this is a bare URL handed to FFmpeg.
-        return (
-            f"{self.internal_url}/Items/{quote(track_id, safe='')}/Download"
-            f"?{urlencode({'api_key': self.token, 'ApiKey': self.token})}"
+        # but this is a bare URL handed to FFmpeg. An API-key login sends the
+        # key the same way its generation takes it — and only that spelling:
+        # 12 answers 401 to the lowercase one even when the right one is
+        # there (see auth_params()).
+        if self.token:
+            auth = {"api_key": self.token, "ApiKey": self.token}
+        elif self.api_key:
+            auth = {"ApiKey": self.api_key} if self.api_key_as_param else {"api_key": self.api_key}
+        else:
+            auth = {}
+        return f"{self.internal_url}/Items/{quote(track_id, safe='')}/Download" + (
+            f"?{urlencode(auth)}" if auth else ""
         )
 
     def get_download_url(self, track_id: str) -> str:
@@ -275,7 +330,15 @@ class JellyfinClient:
         # caches and what lets Jellyfin answer from its own.
         item_id, version = split_artwork_id(cover_art_id)
         url = f"{base}/Items/{quote(item_id, safe='')}/Images/Primary?maxHeight={size}"
-        return f"{url}&tag={quote(version, safe='')}" if version else url
+        if version:
+            url += f"&tag={quote(version, safe='')}"
+        # An API-key login on the servers that take the key only as a query
+        # parameter (12) needs it here too: this URL is fetched with the
+        # auth *headers* alone (routes/coverart.py, media/bridge.py).
+        params = self.auth_params()
+        if params:
+            url += "&" + urlencode(params)
+        return url
 
     def ping(self) -> bool:
         """Verifies the token actually authenticates — hits an endpoint that
@@ -283,9 +346,15 @@ class JellyfinClient:
         can reach), so this can't be satisfied by an unrelated/garbage token.
         True, or raises LoginFailed saying why."""
         try:
+            # /Users/Me answers 400 to an API key on Jellyfin 12: a
+            # dashboard key is server-level and carries no user, while a
+            # token login has one. A data route both kinds reach is the
+            # verification that works for both.
+            path = "/Items?Limit=1" if self.api_key else "/Users/Me"
             response = http_client.get(
-                f"{self.internal_url}/Users/Me",
+                f"{self.internal_url}{path}",
                 headers=self._auth_header(),
+                params={"Limit": 1, **self.auth_params()} if self.api_key else self.auth_params(),
                 timeout=10,
             )
             response.raise_for_status()

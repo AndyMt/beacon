@@ -210,6 +210,15 @@ export interface HealthResponse {
   // Whether the account is an administrator, as the address signed in with
   // reports it. Null where it did not say.
   session_is_admin?: boolean | null
+  // Guest mode (connect/core/guest.py): the deployment signs in with an API
+  // key of its own, and `guest_authenticated` says whether that login
+  // actually works. A renderer with both hides the login screen and takes
+  // the session as it comes (stores/auth.ts's adoptGuest()).
+  guest_mode?: boolean
+  guest_authenticated?: boolean
+  // The speaker a play that names none lands on, as a {type, name} pair —
+  // null where there is no stored choice. Absent from an older connect.
+  default_output_device?: { type: string; name: string } | null
 }
 
 /** The chosen files as base64: a .p12/.pfx, or certificate and key as PEM. */
