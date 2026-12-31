@@ -44,6 +44,7 @@ function makeRouter() {
       { path: '/', component: { template: '<div />' } },
       { path: '/playlists', component: { template: '<div />' } },
       { path: '/playlists/:id', component: PlaylistDetailView },
+      { path: '/now-playing', name: 'now-playing', component: { template: '<div />' } },
     ],
   })
 }
@@ -651,6 +652,50 @@ describe('PlaylistDetailView', () => {
       expect(vm.filters).toEqual({})
       expect(vm.sortValue).toBe('own')
       expect(shown()).toEqual(['a', 'b', 'c'])
+    })
+  })
+
+  describe('playing as a guest', () => {
+    /** What connect's /health answers once its API-key login works
+     * (connect/core/guest.py) — the shape stores/auth.ts's isGuest() reads. */
+    function guestHealth() {
+      return {
+        ffmpeg: true,
+        navidrome_configured: true,
+        server_lock: null,
+        session_server_type: 'jellyfin',
+        guest_mode: true,
+        guest_authenticated: true,
+      }
+    }
+
+    async function mountPlaylist(guest: boolean) {
+      useAuthStore().username = 'thomas'
+      useAuthStore().health = guest ? guestHealth() : null
+      vi.spyOn(useLibraryStore(), 'fetchPlaylist').mockResolvedValue(
+        makePlaylist({ songs: [makeSong('a', { title: 'Track A' })], songCount: 1 }),
+      )
+      const { wrapper, router } = await mountView()
+      const vm = wrapper.vm as unknown as { playAll(): Promise<void> }
+      vi.spyOn(usePlaybackStore(), 'playSongList').mockResolvedValue()
+      return { vm, router }
+    }
+
+    it('hands the guest over to now playing, lyrics asked for', async () => {
+      const { vm, router } = await mountPlaylist(true)
+
+      await vm.playAll()
+
+      expect(router.currentRoute.value.name).toBe('now-playing')
+      expect(router.currentRoute.value.query.lyrics).toBe('1')
+    })
+
+    it('leaves a logged-in user on the playlist they picked', async () => {
+      const { vm, router } = await mountPlaylist(false)
+
+      await vm.playAll()
+
+      expect(router.currentRoute.value.path).toBe('/playlists/p1')
     })
   })
 

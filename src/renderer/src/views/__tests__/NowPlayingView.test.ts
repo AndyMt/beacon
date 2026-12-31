@@ -101,9 +101,9 @@ function makeRouter() {
   })
 }
 
-async function mountView(props: Record<string, unknown> = {}) {
+async function mountView(props: Record<string, unknown> = {}, query = '') {
   const router = makeRouter()
-  await router.push('/')
+  await router.push(`/${query}`)
   await router.isReady()
   const host = mount(
     {
@@ -160,6 +160,25 @@ describe('NowPlayingView', () => {
 
       expect(wrapper.text()).toContain('Nothing is playing right now.')
       expect(wrapper.find('.now-playing__title').exists()).toBe(false)
+    })
+  })
+
+  describe('arriving with lyrics asked for', () => {
+    /** The guest playlist page's Play lands here with ?lyrics=1 — the
+     * panel comes up open, without a further click on the toolbar's
+     * lyrics button. */
+    it('opens the panel when the route asks for it', async () => {
+      const { wrapper } = await mountView({}, '?lyrics=1')
+
+      expect(useDrawersStore().lyricsPanelOpen).toBe(true)
+      expect((wrapper.vm as unknown as { showLyrics: boolean }).showLyrics).toBe(true)
+    })
+
+    it('leaves the panel alone when the route does not ask', async () => {
+      const { wrapper } = await mountView()
+
+      expect(useDrawersStore().lyricsPanelOpen).toBe(false)
+      expect((wrapper.vm as unknown as { showLyrics: boolean }).showLyrics).toBe(false)
     })
   })
 

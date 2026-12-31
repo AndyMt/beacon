@@ -254,6 +254,9 @@ export default {
       milkdropBeats: markRaw(new SongBeats()),
     }
   },
+  created() {
+    if (this.$route.query.lyrics === '1') this.drawersStore.lyricsPanelOpen = true
+  },
   computed: {
     playbackStore() {
       return usePlaybackStore()

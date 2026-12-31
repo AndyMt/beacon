@@ -407,6 +407,9 @@ export default {
       // peek: replaces the queue with more than one song — see
       // peekQueueDrawer()'s own comment for the rule.
       await usePlaybackStore().playSongList(this.shownSongs, 0, false, this.shownSongs.length > 1)
+      if (this.authStore.isGuest) {
+        await this.$router.push({ name: 'now-playing', query: { lyrics: '1' } })
+      }
     },
   },
 }
