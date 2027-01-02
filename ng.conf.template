@@ -17,6 +17,8 @@ server {
   listen ${WEB_PORT};
   listen [::]:${WEB_PORT};
 
+  ${GUEST_NETWORK_ACL}
+
   # A playlist is changed with every song's id in the address (Subsonic's
   # createPlaylist): nginx's own 8 KB end at about 250 songs. 64 KB is what
   # connect can hand on.
@@ -45,8 +47,8 @@ server {
 
   location / {
     # Not inside another site's page.
-    add_header X-Frame-Options "SAMEORIGIN";
-    add_header Content-Security-Policy "frame-ancestors 'self'";
+    ${GUEST_X_FRAME_OPTIONS}
+    ${GUEST_FRAME_CSP}
     root /usr/share/nginx/html;
     try_files $uri $uri/ /index.html =404;
   }
@@ -59,8 +61,8 @@ server {
   # unchanged).
   location = /index.html {
     add_header Cache-Control "no-cache";
-    add_header X-Frame-Options "SAMEORIGIN";
-    add_header Content-Security-Policy "frame-ancestors 'self'";
+    ${GUEST_X_FRAME_OPTIONS}
+    ${GUEST_FRAME_CSP}
     root /usr/share/nginx/html;
   }
 
@@ -70,8 +72,8 @@ server {
   # Without `always`, the 404 does not carry these headers.
   location /assets/ {
     add_header Cache-Control "public, max-age=31536000, immutable";
-    add_header X-Frame-Options "SAMEORIGIN";
-    add_header Content-Security-Policy "frame-ancestors 'self'";
+    ${GUEST_X_FRAME_OPTIONS}
+    ${GUEST_FRAME_CSP}
     root /usr/share/nginx/html;
     try_files $uri =404;
   }

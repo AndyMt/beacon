@@ -913,7 +913,10 @@ def still_signed_in(
     """For a connection that stays open: whether it would still be let in."""
 
     def check() -> bool:
-        existing = _session_of(x_connect_session, session)
+        if guest.login() is not None:
+            existing = registry.get(x_connect_session or session or DEFAULT_SESSION_ID)
+        else:
+            existing = _session_of(x_connect_session, session)
         registry.recheck(x_connect_session or session or "")
         return existing is not None and existing.authenticated
 

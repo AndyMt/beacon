@@ -76,10 +76,24 @@ case "$(printf '%s' "$DEBUG" | tr '[:upper:]' '[:lower:]')" in
     *) export NGINX_ACCESS_LOG="access_log off;" ;;
 esac
 
+GUEST_NETWORK_ACL=""
+GUEST_X_FRAME_OPTIONS="add_header X-Frame-Options \"SAMEORIGIN\";"
+GUEST_FRAME_CSP="add_header Content-Security-Policy \"frame-ancestors 'self'\";"
+case "$(printf '%s' "${GUEST_MODE:-}" | tr '[:upper:]' '[:lower:]')" in
+    1 | true | yes | on)
+        if [ -n "${GUEST_ALLOW_NETWORK:-}" ]; then
+            GUEST_NETWORK_ACL="allow 127.0.0.0/8; allow ::1; allow ${GUEST_ALLOW_NETWORK}; deny all;"
+            GUEST_X_FRAME_OPTIONS=""
+            GUEST_FRAME_CSP=""
+        fi
+        ;;
+esac
+export GUEST_NETWORK_ACL GUEST_X_FRAME_OPTIONS GUEST_FRAME_CSP
+
 # Alpine nginx reads from /etc/nginx/http.d/, not conf.d/.
 # Limit substitution to named vars only so nginx variables like $uri survive.
 mkdir -p /etc/nginx/http.d
-envsubst '${CONNECT_INTERNAL_TOKEN} ${NGINX_ACCESS_LOG} ${WEB_PORT} ${PORT}' \
+envsubst '${CONNECT_INTERNAL_TOKEN} ${NGINX_ACCESS_LOG} ${WEB_PORT} ${PORT} ${GUEST_NETWORK_ACL} ${GUEST_X_FRAME_OPTIONS} ${GUEST_FRAME_CSP}' \
     < /etc/nginx/templates/default.conf.template \
     > /etc/nginx/http.d/default.conf
 

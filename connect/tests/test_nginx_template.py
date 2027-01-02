@@ -66,6 +66,9 @@ def test_a_missing_asset_is_not_answered_with_the_page():
 
 def test_assets_keep_the_headers_the_page_has():
     # An add_header of its own takes away every inherited one.
-    page = re.findall(r"add_header X-.*|add_header Content-.*", _location("/"))
+    page = re.findall(
+        r"add_header X-.*|add_header Content-.*|\$\{GUEST_(?:X_FRAME_OPTIONS|FRAME_CSP)\}",
+        _location("/"),
+    )
     assert page
     assert all(header in _location("/assets/") for header in page)

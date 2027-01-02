@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { buildSubsonicCredential } from '@/services/subsonic/client'
+import { computeConnectSessionId } from '@/services/connect/session-id'
 import { postConfig, getHealth, postSignOut } from '@/services/connect/config'
 import {
   signInName,
