@@ -10,7 +10,12 @@ import { useLibraryStore, TOP_SONGS_LIMIT } from '@/stores/library'
 import type { Album, Song } from '@/types/library'
 import { loadArtistAlbumSort, type AlbumSort } from '@/services/albumSort'
 import { makeSong } from '@/stores/__tests__/fixtures'
-import { getArtistBio, type ArtistBio } from '@/services/connect/recommendations'
+import {
+  getArtistBio,
+  getArtistLinksByMbid,
+  type ArtistBio,
+} from '@/services/connect/recommendations'
+import { getDeezerArtistLink } from '@/services/connect/deezer'
 import { getArtistArt, rememberBackground } from '@/services/connect/fanart'
 import { useFanartStore } from '@/stores/fanart'
 import { useAuthStore } from '@/stores/auth'
@@ -21,7 +26,13 @@ import ArtistDetailView from '../ArtistDetailView.vue'
 vi.mock('@/services/connect/recommendations', () => ({
   getArtistImages: vi.fn().mockResolvedValue({}),
   getArtistLinks: vi.fn().mockResolvedValue({}),
+  getArtistLinksByMbid: vi.fn().mockResolvedValue({}),
   getArtistBio: vi.fn().mockResolvedValue(null),
+}))
+
+vi.mock('@/services/connect/deezer', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/connect/deezer')>()),
+  getDeezerArtistLink: vi.fn().mockResolvedValue('https://www.deezer.com/artist/2'),
 }))
 
 vi.mock('@/services/connect/fanart', async (importOriginal) => ({
@@ -55,6 +66,7 @@ interface ArtistVm {
     banner: string | null
   } | null
   readonly canCycleBackground: boolean
+  externalLinkUrls: Record<string, string>
   cycleBackground(): Promise<void>
   readonly artistLogo: string | null
   readonly backdropIsPhoto: boolean
@@ -394,7 +406,7 @@ describe('ArtistDetailView Wikipedia paragraph', () => {
 
     const { vm } = await mountArtist(makeArtist([album('x', 2000)]))
 
-    expect(getArtistBio).toHaveBeenCalledWith('Artist One', 'de')
+    expect(getArtistBio).toHaveBeenCalledWith('Artist One', 'de', undefined)
     expect(vm.bio).toEqual(BIO)
   })
 
@@ -405,7 +417,7 @@ describe('ArtistDetailView Wikipedia paragraph', () => {
     ;(i18n.global.locale as unknown as string) = 'fr'
     await flushPromises()
 
-    expect(getArtistBio).toHaveBeenLastCalledWith('Artist One', 'fr')
+    expect(getArtistBio).toHaveBeenLastCalledWith('Artist One', 'fr', undefined)
   })
 
   it('discards a paragraph that arrives after the route moved on', async () => {
@@ -460,6 +472,17 @@ describe('ArtistDetailView Fanart.tv images', () => {
     vi.mocked(getArtistArt).mockReset().mockResolvedValue(null)
   })
 
+  it('asks by id about an artist who shares the name', async () => {
+    const artist = { ...makeArtist([album('x', 2000)]), musicBrainzId: 'mb-dj' }
+    const { vm } = await mountArtist({ ...artist, disambiguation: 'hardhouse DJ' })
+
+    expect(getArtistArt).toHaveBeenCalledWith('Artist One', 'mb-dj')
+    expect(getArtistBio).toHaveBeenCalledWith('Artist One', expect.any(String), 'mb-dj')
+    expect(getArtistLinksByMbid).toHaveBeenCalledWith(['mb-dj'])
+    expect(getDeezerArtistLink).toHaveBeenCalledWith('Artist One', ['Album x'])
+    expect(vm.externalLinkUrls.deezer).toBe('https://www.deezer.com/artist/2')
+  })
+
   it('uses the artist background and clear logo when Fanart.tv has them', async () => {
     vi.mocked(getArtistArt).mockResolvedValue({
       banner: null,
@@ -470,7 +493,7 @@ describe('ArtistDetailView Fanart.tv images', () => {
 
     const { vm } = await mountArtist(makeArtist([album('x', 2000)]))
 
-    expect(getArtistArt).toHaveBeenCalledWith('Artist One')
+    expect(getArtistArt).toHaveBeenCalledWith('Artist One', undefined)
     expect(vm.artistArt?.background).toBe('https://assets.fanart.tv/bg.jpg')
     expect(vm.artistLogo).toBe('https://assets.fanart.tv/logo.png')
     expect(vm.backdropIsPhoto).toBe(true)
@@ -533,7 +556,7 @@ describe('ArtistDetailView Fanart.tv images', () => {
 
     expect(vm.backdropUrl).toBe('bg2')
     // What the next page for this artist opens with.
-    expect(rememberBackground).toHaveBeenCalledWith('Artist One', 'bg2')
+    expect(rememberBackground).toHaveBeenCalledWith('Artist One', 'bg2', undefined)
   })
 
   it('offers no cycle button with a single background', async () => {
@@ -576,5 +599,18 @@ describe('downloading the artist from a linked server', () => {
   it("is not offered for the library's own", async () => {
     const { vm } = await mountArtist(makeArtist([]))
     expect(vm.takeInId).toBe('')
+  })
+})
+
+describe('ArtistDetailView for Various Artists', () => {
+  it('loads the albums its songs are counted by, for nobody else', async () => {
+    const store = useLibraryStore()
+    store.fetchAlbums = vi.fn().mockResolvedValue(undefined)
+
+    await mountArtist(makeArtist([album('x', 2000)]))
+    expect(store.fetchAlbums).not.toHaveBeenCalled()
+
+    await mountArtist({ ...makeArtist([album('x', 2000)]), name: 'Various Artists' })
+    expect(store.fetchAlbums).toHaveBeenCalledTimes(1)
   })
 })

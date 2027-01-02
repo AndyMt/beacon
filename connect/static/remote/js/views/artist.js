@@ -38,7 +38,8 @@ export function renderArtist(root, params) {
       const meta = document.createElement('div');
       meta.className = 'row-subtitle';
       const count = albums.length;
-      meta.textContent = t(count === 1 ? 'artist.albumCount1' : 'artist.albumCountN', { count: n(count) });
+      const albumCount = t(count === 1 ? 'artist.albumCount1' : 'artist.albumCountN', { count: n(count) });
+      meta.textContent = [artist.disambiguation, albumCount].filter(Boolean).join(' · ');
       text.append(name, meta);
       header.appendChild(text);
       container.appendChild(header);
@@ -50,7 +51,7 @@ export function renderArtist(root, params) {
       radio.className = 'btn btn-primary artist-radio';
       radio.innerHTML = `<i class="mdi mdi-radio-tower"></i> ${t('artist.radio')}`;
       radio.addEventListener('click', () => fireCommand('play-artist-radio', { artistId: artist.id }));
-      actions.appendChild(radio);
+      if (state.snapshot.song_radio_supported) actions.appendChild(radio);
 
       // The heart the app's own artist page carries, where the server has
       // favourites at all.

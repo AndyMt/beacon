@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 
 import aiohttp
 from yarl import URL
@@ -24,7 +24,6 @@ KEY_HEADER = "X-Beacon-Device-Key"
 API_PATH = "/device-link/v1"
 # The most /library/albums gives at once.
 _ALBUM_PAGE = 500
-_REPEAT_ORDER = ("off", "all", "one")
 
 # The older API's commands, with what each needs here: (v1 type, fields).
 _RENAMED = {
@@ -79,8 +78,22 @@ def snapshot_of(player: dict, now: float | None = None) -> dict:
         }
         if party
         else None,
+        "library": "play_song" in (player.get("commands") or []),
         "song_radio_supported": "play_song_radio" in (player.get("commands") or []),
     }
+
+
+async def _lines(content: aiohttp.StreamReader) -> AsyncIterator[bytes]:
+    """The stream line by line. aiohttp's own way gives up on a long line, and
+    an event holds the whole queue."""
+    rest = bytearray()
+    async for chunk in content.iter_any():
+        rest += chunk
+        if b"\n" in chunk:
+            *lines, tail = rest.split(b"\n")
+            rest = bytearray(tail)
+            for line in lines:
+                yield bytes(line)
 
 
 class BeaconV1Client:
@@ -88,7 +101,6 @@ class BeaconV1Client:
         self._session = session
         self.url = url.rstrip("/")
         self._key = key
-        self._player: dict = {}
         # Picked while nothing played: a server starts the next song there.
         self._speakers: list[dict] = []
         # A server has no computer of its own to play on (/me's `player`).
@@ -119,16 +131,15 @@ class BeaconV1Client:
                 if resp.status != 200:
                     raise BeaconError(f"{path}: HTTP {resp.status}")
                 return await resp.json()
-        except aiohttp.ClientError as e:
-            raise BeaconError(str(e)) from e
+        except (aiohttp.ClientError, TimeoutError) as e:
+            raise BeaconError(str(e) or "No answer") from e
 
     async def me(self) -> dict:
         """Who the key belongs to and what it may do."""
         return await self._get("/me")
 
     async def get_state(self) -> dict:
-        self._player = await self._get("/player")
-        return snapshot_of(self._player)
+        return snapshot_of(await self._get("/player"))
 
     async def query(self, path: str, params: dict | None = None) -> dict:
         if path == "devices":
@@ -157,18 +168,8 @@ class BeaconV1Client:
         await self._send(self._translated(type_, payload or {}))
 
     def _translated(self, type_: str, payload: dict) -> dict:
-        """The older API toggles shuffle and autoplay and cycles repeat;
-        here the wanted state is sent, worked out from the last one seen."""
-        player = self._player
-        if type_ in ("shuffle", "autoplay"):
-            on = not player.get(type_)
-            player[type_] = on
-            return {"type": type_, "on": on}
-        if type_ == "repeat":
-            current = player.get("repeat") if player.get("repeat") in _REPEAT_ORDER else "off"
-            mode = _REPEAT_ORDER[(_REPEAT_ORDER.index(current) + 1) % 3]
-            player["repeat"] = mode
-            return {"type": "repeat", "mode": mode}
+        if type_ in ("shuffle", "autoplay", "repeat"):
+            return {"type": type_, **payload}
         if type_ == "cast-to-many":
             devices = [
                 {"type": t["deviceType"], "name": t["name"]} for t in payload.get("targets", [])
@@ -198,8 +199,8 @@ class BeaconV1Client:
                         self._speakers = []
                     return
                 detail = await resp.text()
-        except aiohttp.ClientError as e:
-            raise BeaconError(str(e)) from e
+        except (aiohttp.ClientError, TimeoutError) as e:
+            raise BeaconError(str(e) or "No answer") from e
         if command["type"] == "devices" and resp.status == 409 and "nothing_playing" in detail:
             # A server has nothing to move yet: the speakers are where the
             # next song starts.
@@ -223,7 +224,7 @@ class BeaconV1Client:
             return None
         return str(URL(f"{self.base}/player/cover").with_query({"for": subject}))
 
-    def cover_url(self, cover_art_id: str, session_id: str | None = None) -> str:
+    def cover_url(self, cover_art_id: str) -> str:
         return f"{self.base}/library/cover/{cover_art_id}"
 
     def station_logo_url(self, station: dict | None) -> str | None:
@@ -239,7 +240,7 @@ class BeaconV1Client:
                 if resp.status != 200:
                     return None, None
                 return await resp.read(), resp.headers.get("Content-Type")
-        except aiohttp.ClientError:
+        except (aiohttp.ClientError, TimeoutError):
             return None, None
 
     async def listen(
@@ -248,6 +249,7 @@ class BeaconV1Client:
         on_available: Callable[[bool], None],
     ) -> None:
         """Follows /player/events until cancelled, reconnecting on its own.
+        Raises BeaconAuthError for a key Beacon refuses: retrying one is no use.
         A desktop app whose window is closed, or signed in as somebody else,
         is unavailable as when it is not running."""
         while True:
@@ -261,7 +263,7 @@ class BeaconV1Client:
                 ) as resp:
                     if resp.status != 200:
                         raise BeaconError(f"HTTP {resp.status}")
-                    async for raw in resp.content:
+                    async for raw in _lines(resp.content):
                         line = raw.decode("utf-8", "replace").strip()
                         if not line.startswith("data:"):
                             continue
@@ -270,10 +272,12 @@ class BeaconV1Client:
                         except ValueError:
                             _LOGGER.debug("Unparseable event: %s", line)
                             continue
-                        self._player = player
                         on_available(bool(player.get("available")))
                         on_state(snapshot_of(player))
             except asyncio.CancelledError:
+                raise
+            except BeaconAuthError:
+                on_available(False)
                 raise
             except (BeaconError, aiohttp.ClientError, TimeoutError) as e:
                 _LOGGER.debug("Event stream from %s ended: %s", self.url, e)

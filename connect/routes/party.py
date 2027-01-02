@@ -49,7 +49,7 @@ from core.party import (
 )
 from core.party_broadcast import Broadcaster
 from core.queue_jump import advance_now
-from core.session import registry
+from core.session import registry, require_authenticated_session
 from core.state import PORT, get_local_ip
 from core.trusted_proxies import client_ip, is_trusted_proxy
 from routes.coverart import cover_image
@@ -70,6 +70,9 @@ SEARCHES = (60, 60)
 COVERS = (600, 60)
 LYRICS = (30, 60)
 WAVEFORMS = (30, 60)
+# How long a guest's page may be gone before the skip votes are counted
+# without them: a reload or a dropped connection is back well before.
+RECOUNT_SECONDS = 10.0
 MAX_VISUALIZER_STREAMS = 50
 # Listening along. Two per guest, so a reconnect can open the new stream
 # before the old one is noticed gone; a third ends the oldest instead.
@@ -129,7 +132,10 @@ async def add_security_headers(request: Request, call_next):
 
 # ── Host (desktop, CONNECT_TOKEN) ───────────────────────────────────────────
 
-host_router = APIRouter(prefix="/party-host", dependencies=[Depends(require_token)])
+host_router = APIRouter(
+    prefix="/party-host",
+    dependencies=[Depends(require_token), Depends(require_authenticated_session)],
+)
 
 
 class EnableRequest(BaseModel):
@@ -311,6 +317,7 @@ async def push_lyrics(req: LyricsRequest):
 async def kick_guest(guest_id: str):
     if not party.kick(guest_id):
         raise HTTPException(status_code=404)
+    await _recount_votes()
     await party.broadcast()
     return _host_status()
 
@@ -418,6 +425,7 @@ async def leave(request: Request):
     guest = party.guest(sid)
     if guest is not None:
         party.kick(guest.guest_id)
+        await _recount_votes()
         await party.broadcast()
     response = JSONResponse({"success": True})
     response.delete_cookie(COOKIE_NAME, path="/party")
@@ -462,6 +470,9 @@ async def guest_events(request: Request, guest: Guest = Depends(require_guest)):
             party.streams[guest.guest_id] -= 1
             if party.streams[guest.guest_id] <= 0:
                 party.streams.pop(guest.guest_id, None)
+                task = asyncio.create_task(_page_closed())
+                _closing.add(task)
+                task.add_done_callback(_closing.discard)
 
     return StreamingResponse(
         generator(),
@@ -583,15 +594,19 @@ async def get_album(album_id: str, guest: Guest = Depends(require_guest)):
     }
 
 
-async def _on_cast(edit) -> None:
+async def _on_cast(edit) -> bool:
     """A wish or withdrawal applied to the host's cast queue by connect
-    itself (core/party_queue.py), told to the guests straight away."""
+    itself (core/party_queue.py), told to the guests straight away. False if
+    the cast has ended meanwhile, and it is one for the host's window."""
     try:
         await edit
+    except party_queue.CastOver:
+        return False
     except party_queue.Refusal as e:
         raise HTTPException(status_code=_REFUSALS[e.code], detail=e.code) from e
     party.rebuild()
     await party.broadcast()
+    return True
 
 
 async def _relay_guest_command(command_type: str, payload: dict) -> None:
@@ -626,17 +641,11 @@ async def wish(req: WishRequest, guest: Guest = Depends(require_guest)):
             # Told apart from an unknown song in no way: what the other
             # libraries hold is none of a guest's business.
             raise HTTPException(status_code=_REFUSALS["not-found"], detail="not-found")
-        await _on_cast(
-            party_queue.wish(
-                party,
-                session,
-                song_id,
-                guest.guest_id,
-                guest.name,
-                secrets.token_urlsafe(12),
-            )
+        wished = party_queue.wish(
+            party, session, song_id, guest.guest_id, guest.name, secrets.token_urlsafe(12)
         )
-        return {"success": True}
+        if await _on_cast(wished):
+            return {"success": True}
     song_id = _check_id(req.song_id)
     if not party_library.server_released(song_id, party.settings.library_folders):
         raise HTTPException(status_code=_REFUSALS["not-found"], detail="not-found")
@@ -658,12 +667,45 @@ async def withdraw(request_id: str, guest: Guest = Depends(require_guest)):
     _limit(f"withdraw:{guest.guest_id}", WITHDRAWALS)
     session = party.host_cast()
     if session is not None:
-        await _on_cast(party_queue.withdraw(party, session, _check_id(request_id), guest.guest_id))
-        return {"success": True}
+        withdrawn = party_queue.withdraw(party, session, _check_id(request_id), guest.guest_id)
+        if await _on_cast(withdrawn):
+            return {"success": True}
     await _relay_guest_command(
         "party-withdraw", {"requestId": _check_id(request_id), "guestId": guest.guest_id}
     )
     return {"success": True}
+
+
+async def _skip() -> bool:
+    """While the host casts, connect skips itself - the host's window may be
+    asleep. False when there was nothing to skip to."""
+    session = party.host_cast()
+    if session is not None:
+        # Guests vote on the song they are shown, which is the last one until
+        # the speaker has taken the next.
+        return await advance_now(session, party.current_song_id)
+    await relay_command("next", {})
+    return True
+
+
+async def _recount_votes() -> None:
+    """Fewer guests need fewer votes: the ones there are may be enough."""
+    if party.recount():
+        try:
+            await _skip()
+        except HTTPException as e:
+            logger.warning(f"[party] Skipping after a guest left failed: {e.detail}")
+
+
+# Kept so they are not garbage collected while they wait.
+_closing: set[asyncio.Task] = set()
+
+
+async def _page_closed() -> None:
+    await asyncio.sleep(RECOUNT_SECONDS)
+    if party.is_active():
+        await _recount_votes()
+        await party.broadcast()
 
 
 @router.post("/api/skip", dependencies=[Depends(require_same_origin)])
@@ -671,15 +713,11 @@ async def vote_skip(guest: Guest = Depends(require_guest)):
     _limit(f"vote:{guest.guest_id}", VOTES)
     if not party.can_skip():
         raise HTTPException(status_code=409, detail="Skipping is not available right now")
-    if party.vote(guest.guest_id):
-        # The skip happens before the broadcast so nobody sees the counter
-        # reset for a song that is still playing. While the host casts,
-        # connect skips itself - the host's window may be asleep.
-        session = party.host_cast()
-        if session is not None:
-            await advance_now(session)
-        else:
-            await relay_command("next", {})
+    # The skip happens before the broadcast so nobody sees the counter reset
+    # for a song that is still playing.
+    if party.vote(guest.guest_id) and not await _skip():
+        await party.broadcast()
+        raise HTTPException(status_code=409, detail="Skipping is not available right now")
     await party.broadcast()
     return {"success": True}
 

@@ -16,12 +16,15 @@ import {
 import type { Song } from '@/types/library'
 import type { CastPartyRequest } from '@/services/connect/types'
 import { usePlaybackStore } from './playback'
+import { PLAYBACK_WATCH_DEPTH } from './playback/state'
 import { useRemoteControlStore } from './remoteControl'
 import { useLyricsStore } from './lyrics'
 import { useFanartStore } from './fanart'
+import { useLibraryStore } from './library'
 import { useConnectStore } from './connect'
 import { fanartSource, getArtistArt, shownBackgroundSource } from '@/services/connect/fanart'
 import { pushPartyLyrics } from '@/services/party/http'
+import { insertSongs } from '@/services/playback/queueOps'
 import { randomId } from '@/services/randomId'
 
 /** One guest's wish, tied to the exact queue entry it put there - by
@@ -32,6 +35,11 @@ export interface PartyRequest {
   guestId: string
   guestName: string
   requestedAt: number
+  /** For a song the host had queued already: the id of the one it came after
+   * then. Withdrawing the wish puts it back there instead of taking it out. */
+  cameAfter: string | null
+  /** How many more times that song came up behind it, to tell them apart. */
+  cameAfterCopies: number
 }
 
 export interface PartySettings {
@@ -47,6 +55,14 @@ export interface PartySettings {
   libraryFolders: string[]
 }
 
+interface SnapshotRequest {
+  id: string
+  guest_id: string
+  guest_name: string
+  came_after: string | null
+  came_after_copies: number
+}
+
 function fromCast(request: CastPartyRequest, song: Song): PartyRequest & { position: number } {
   return {
     id: request.id,
@@ -54,6 +70,8 @@ function fromCast(request: CastPartyRequest, song: Song): PartyRequest & { posit
     guestId: request.guest_id,
     guestName: request.guest_name,
     requestedAt: request.requested_at * 1000,
+    cameAfter: request.came_after ?? null,
+    cameAfterCopies: request.came_after_copies ?? 0,
     position: request.position,
   }
 }
@@ -147,6 +165,9 @@ let unsubscribeCast: (() => void) | null = null
 // What the guests were last sent, so lyrics go out once per change rather
 // than with every snapshot.
 let sentLyricsKey: string | null = null
+// The last of them connect has: guests ask only once per key, so one that is
+// still on its way would leave them without.
+let arrivedLyrics: { songId: string; key: string } | null = null
 let lyricsSongId: string | null = null
 let artistBackdrops: { artist: string; urls: string[] } | null = null
 
@@ -162,6 +183,11 @@ function queuePosition(queue: Song[], song: Song): number {
   return queue.findIndex((t) => toRaw(t) === raw)
 }
 
+/** Songs that may stand between two wishes, or before the first, for them to
+ * count as one block - connect's core/party_queue.py has the same number, and
+ * says why. */
+const MAX_GAP = 3
+
 /** Where a new wish goes: round-robin across guests, inside the block of
  * wishes right after the current song. A guest's n-th open wish belongs to
  * round n, and a new one is placed after the last open wish of the same or
@@ -171,11 +197,17 @@ export function wishInsertIndex(
   guestId: string,
   currentIndex: number,
 ): number {
-  const sorted = [...pending].sort((a, b) => a.position - b.position)
+  const block: typeof pending = []
+  let last = currentIndex
+  for (const p of [...pending].sort((a, b) => a.position - b.position)) {
+    if (p.position - last - 1 > MAX_GAP) break
+    block.push(p)
+    last = p.position
+  }
   const seen = new Map<string, number>()
-  const myRound = sorted.filter((p) => p.guestId === guestId).length
+  const myRound = block.filter((p) => p.guestId === guestId).length
   let after = currentIndex
-  for (const p of sorted) {
+  for (const p of block) {
     const round = seen.get(p.guestId) ?? 0
     seen.set(p.guestId, round + 1)
     if (round <= myRound) after = p.position
@@ -324,6 +356,8 @@ export const usePartyStore = defineStore('party', {
       if (!status.enabled) this.stopped()
       // Another window took the party over (see takeOver()).
       else if (this.hostedHere && status.host_tab !== tabId()) this.stopped()
+      // Again, in case they did not get through.
+      else if (unsubscribeLyrics) this.shareLyrics()
     },
 
     async enable(): Promise<void> {
@@ -408,7 +442,7 @@ export const usePartyStore = defineStore('party', {
             this.prune()
             this.followSong()
           },
-          { detached: true },
+          { detached: true, deep: PLAYBACK_WATCH_DEPTH },
         )
         this.followSong()
       }
@@ -442,7 +476,7 @@ export const usePartyStore = defineStore('party', {
       // window shows, or will show once Now Playing opens.
       if (song.artist && useFanartStore().enabled) {
         const artist = song.artist
-        void getArtistArt(artist)
+        void getArtistArt(artist, useLibraryStore().namesakeMbid(song.artistId))
           .then((art) => {
             // Every background, so guests can step through them on their
             // own as the app's cycle button does.
@@ -465,17 +499,27 @@ export const usePartyStore = defineStore('party', {
       if (!key || key === sentLyricsKey) return
       const lyrics = useLyricsStore()
       sentLyricsKey = key
+      const songId = lyrics.songId!
       void pushPartyLyrics({
-        song_id: lyrics.songId!,
+        song_id: songId,
         synced: lyrics.synced,
         offset: lyrics.offset,
-        lines: lyrics.lines.map((line) => ({ time: line.time, text: line.text })),
+        lines: lyrics.lines.map(({ time, text, words, ends }) => ({ time, text, words, ends })),
       })
-        // Only now, so a guest told about new lyrics finds them there.
-        .then(() => useRemoteControlStore().refreshSnapshot())
-        .catch(() => {
-          sentLyricsKey = null
+        .then(() => {
+          if (sentLyricsKey !== key) return
+          arrivedLyrics = { songId, key }
+          useRemoteControlStore().refreshSnapshot()
         })
+        .catch(() => {
+          if (sentLyricsKey === key) sentLyricsKey = null
+        })
+    },
+
+    /** The key guests are told, once the lyrics behind it are there to ask for. */
+    sharedLyricsKey(): string | null {
+      const song = usePlaybackStore().currentSong
+      return arrivedLyrics && arrivedLyrics.songId === song?.id ? arrivedLyrics.key : null
     },
 
     /** Changes whenever the lyrics guests should see do; null while there
@@ -486,7 +530,7 @@ export const usePartyStore = defineStore('party', {
       if (!song || lyrics.songId !== song.id || lyrics.loading || !lyrics.lines.length) {
         return null
       }
-      return `${lyrics.songId}:${lyrics.source ?? ''}:${lyrics.remoteId ?? ''}:${lyrics.offset}:${lyrics.lines.length}`
+      return `${lyrics.songId}:${lyrics.source ?? ''}:${lyrics.remoteId ?? ''}:${lyrics.offset}:${lyrics.lines.length}:${lyrics.lines.filter((line) => line.words).length}:${lyrics.lines.filter((line) => line.ends !== undefined).length}`
     },
 
     /** The Fanart.tv background this window shows for the playing artist,
@@ -494,7 +538,7 @@ export const usePartyStore = defineStore('party', {
     backdropSource(): string | null {
       const song = usePlaybackStore().currentSong
       if (!song?.artist || !useFanartStore().enabled) return null
-      return shownBackgroundSource(song.artist)
+      return shownBackgroundSource(song.artist, useLibraryStore().namesakeMbid(song.artistId))
     },
 
     /** All of the playing artist's backgrounds, for guests to step through. */
@@ -521,6 +565,7 @@ export const usePartyStore = defineStore('party', {
       unsubscribeCast = null
       this.castRequests = null
       sentLyricsKey = null
+      arrivedLyrics = null
       lyricsSongId = null
       artistBackdrops = null
       useRemoteControlStore().stopRelayUnlessNeeded()
@@ -569,6 +614,11 @@ export const usePartyStore = defineStore('party', {
         playback.currentIndex < 0
           ? playback.queue.length
           : wishInsertIndex(pending, guestId, playback.currentIndex)
+      const coming = this.comingUpAt(song)
+      const cameAfter = coming > 0 ? playback.queue[coming - 1]!.id : null
+      const cameAfterCopies = playback.queue.filter(
+        (other, position) => coming > 0 && position > coming && other.id === cameAfter,
+      ).length
       const entry = this.wishEntry(song, index)
       if (!entry) return
       this.requests.push({
@@ -577,7 +627,46 @@ export const usePartyStore = defineStore('party', {
         guestId,
         guestName,
         requestedAt: Date.now(),
+        cameAfter,
+        cameAfterCopies,
       })
+    },
+
+    /** The wishes still to come, before the host starts another queue - for
+     * carryOver() once it is there. */
+    waitingWishes(): PartyRequest[] {
+      const { currentIndex } = usePlaybackStore()
+      return this.activeRequests.filter((r) => r.position > currentIndex)
+    },
+
+    /** Puts wishes the host's new queue does not hold right after position
+     * `after`, in their order - connect's core/party_queue.py does the same
+     * for a cast started elsewhere. While casting, the requests themselves
+     * are connect's, which finds their songs in the queue it is sent. */
+    carryOver(waiting: PartyRequest[], after: number): void {
+      const { queue, originalQueue, currentIndex } = usePlaybackStore()
+      if (!waiting.length || !queue.length) return
+      const held = (wish: PartyRequest) =>
+        queue.find((entry, position) => position >= currentIndex && entry.id === wish.song.id)
+      const missing = waiting.filter((wish) => !held(wish))
+      const entries = insertSongs(
+        queue,
+        originalQueue,
+        after + 1,
+        missing.map((wish) => toRaw(wish.song)),
+      )
+      if (this.castRequests) return
+      this.requests = waiting.map((wish) => {
+        const at = missing.indexOf(wish)
+        // What it came after was in the queue that is gone.
+        return { ...wish, song: at < 0 ? held(wish)! : entries[at]!, cameAfter: null }
+      })
+    },
+
+    /** Where `song` already stands in the queue ahead, or -1. */
+    comingUpAt(song: Song): number {
+      const { queue, currentIndex } = usePlaybackStore()
+      return queue.findIndex((entry, position) => position > currentIndex && entry.id === song.id)
     },
 
     /** The queue entry a wish for `song` becomes, `index` being where the
@@ -589,9 +678,7 @@ export const usePartyStore = defineStore('party', {
       const playback = usePlaybackStore()
       // Never in front of a song the mix has settled on as next.
       const index = Math.max(wanted, playback.lockedNextIndex + 1)
-      const queued = playback.queue.findIndex(
-        (entry, position) => position > playback.currentIndex && entry.id === song.id,
-      )
+      const queued = this.comingUpAt(song)
       if (queued < 0) {
         // What went in, not `song`: insertAt() hands back a copy when that
         // very object is queued already, and the request has to point at
@@ -611,7 +698,17 @@ export const usePartyStore = defineStore('party', {
         throw new PartyRefusal('not-found')
       }
       if (request.guestId !== guestId) throw new PartyRefusal('forbidden')
-      playback.removeFromQueue(request.position)
+      if (request.cameAfter === null) {
+        playback.removeFromQueue(request.position)
+      } else {
+        // The host's own song: back to where it was, or left where it is
+        // once what it came after has gone by.
+        const places = playback.queue.flatMap((entry, position) =>
+          position > request.position && entry.id === request.cameAfter ? [position] : [],
+        )
+        const back = places[places.length - 1 - request.cameAfterCopies]
+        if (back !== undefined) playback.reorderQueue(request.position, back)
+      }
       this.requests = this.requests.filter((r) => r.id !== requestId)
     },
 
@@ -621,10 +718,16 @@ export const usePartyStore = defineStore('party', {
     },
 
     /** For the snapshot connect filters for guests (core/party.py). */
-    snapshotRequests(): Record<string, { id: string; guest_id: string; guest_name: string }> {
-      const result: Record<string, { id: string; guest_id: string; guest_name: string }> = {}
+    snapshotRequests(): Record<string, SnapshotRequest> {
+      const result: Record<string, SnapshotRequest> = {}
       for (const r of this.activeRequests) {
-        result[String(r.position)] = { id: r.id, guest_id: r.guestId, guest_name: r.guestName }
+        result[String(r.position)] = {
+          id: r.id,
+          guest_id: r.guestId,
+          guest_name: r.guestName,
+          came_after: r.cameAfter,
+          came_after_copies: r.cameAfterCopies,
+        }
       }
       return result
     },

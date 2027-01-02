@@ -36,6 +36,9 @@
 html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  /* No zooming in on a double tap, which is what pressing a button twice in
+   * a row is to an iPhone. Two fingers still zoom. */
+  touch-action: manipulation;
 }
 
 /* Scrolling stays functional everywhere — only the visual scrollbar chrome
@@ -531,6 +534,19 @@ body {
   margin-bottom: 0;
 }
 
+/* A control that is its own heading, with the marks of where it holds
+ * (SettingScopes.vue) at its end. */
+.setting__scoped-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setting__scoped-row > :first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 /* Reads before the control it introduces; the hint below reads after one.
  * Two names rather than one class plus a modifier, because which side of
  * the control a line belongs on is the whole difference between them. */
@@ -1006,6 +1022,13 @@ body {
    * default without it: the open/close scale should grow out of the corner
    * the popover is pinned to. */
   transform-origin: bottom right;
+}
+
+/* Vuetify's `will-change: transform` (4.4.2) makes the overlay what `fixed`
+ * above is measured from. It lies at the top of the page, so on a page that is
+ * scrolled the popover would be that much too high. */
+.v-overlay:has(.beacon-player-popover) {
+  will-change: auto;
 }
 
 /* ── Volume sliders ───────────────────────────────────────────────────────

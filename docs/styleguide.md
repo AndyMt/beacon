@@ -155,6 +155,9 @@ Body text stays on Vuetify's scale: `text-body-medium`, `text-body-small`,
 
 The Stats hero's display is the one exception to the faces above: it reads in
 VT323, as a device's own display would, and nothing else uses it.
+Dancing Script is likewise only for the lyrics the light writes in Milkdrop's
+Strange Attractors, and Permanent Marker, Rock Salt, Covered By Your Grace and
+Nothing You Could Do only for the lettering in its Ink & Paper.
 
 Inter is bundled (`@fontsource-variable/inter`, imported in `main.css`) and
 reaches Vuetify through `--v-font-body`/`--v-font-heading` in `base.css`.
@@ -255,8 +258,9 @@ than the same heading at a smaller size.
 ### Settings tabs
 
 The Settings page groups its sections into tabs (`views/SettingsView.vue`):
-General (account, language, appearance), Playback, Casting, Library,
-Services (what Beacon looks up outside, and the keys and names it needs),
+General (account, who may sign in, language, appearance), Playback, Casting, Library,
+Tags & files (how the own library names files, and what matching tags goes
+by), Services (what Beacon looks up outside, and the keys and names it needs),
 Connections (the Beacon server, apps and devices), System and About Beacon. A tab is named after what its
 settings are about, never after who may change them: there is no
 "Advanced" tab to collect whatever is left over. The tab is part of the
@@ -268,7 +272,8 @@ the dot on the Settings button points at it wherever Settings opens.
 What only an administrator may change sits in the tab it belongs to and
 keeps itself out of everyone else's way, and a tab left with nothing in it
 for this account is not offered (Library, for a Navidrome account that may
-neither scan nor set up external sources):
+neither scan nor set up external sources; Tags & files, for everyone but
+an administrator of Beacon's own library):
 a section with nothing to show for this account hides itself (the log
 level, the casting permissions) or is left out by the page (the API keys
 and AudioMuse, `managesInstallation` in the auth store). On the desktop
@@ -309,13 +314,138 @@ different button systems - which is how one section ended up with a pill Add
 beside a square Revoke. Icon-only buttons are circles already. A dialog opened
 from the page keeps the app-wide footer (text buttons, see Dialogs).
 
-The tools page (`views/ToolsView.vue`) borrows the same bar, horizontal at
-the top of its left column: one tool at a time, its controls under the
-tabs and what it shows (the libraries measured, the duplicates, the
-missing files) in the right column, which scrolls on its own. The tool is
-part of the address (`/tools/missing`), every tool stays mounted, and a
-tab carries a count of what waits on its tool, so there is a reason to
-open it without opening it first.
+The tools page (`views/ToolsView.vue`) borrows the same bar, horizontal across
+the whole page: one tool at a time, all of them in one column. A tool opens
+with `ToolHead.vue`: a panel saying in a sentence or two what it does, with its
+one main action at the right and, where there are any, its choices below. The
+tab already names the tool, so nothing repeats the name, and what needs more
+words is in the help behind the "?". What it is about follows as a list or as
+cards. Lists are 1200px wide at most; covers and cards fill the page. While
+something runs, `ToolProgress.vue` says what and how far, with the ways to stop
+it. What came of an action is a toast, a question before one `AskDialog.vue`, with a row to tick
+for each part of it that can be left out.
+A list to work through is `ListAndDetail.vue`: the list on the left, all about
+the current entry beside it, so that nothing unfolds and the list never jumps.
+Below 760px of its own width there is one at a time, the detail with a way back.
+Every row is `ListRow.vue`, in the list and for the songs in a detail alike: the
+cover, which plays it and shows the headphones while the row is pointed at
+(always on touch), then the name with the
+artist beside it in the same size (`NameAndArtist.vue`, also the heading of a
+detail), a line of
+details and a line for what is special about it, and a tick at the end where an
+entry can be left out. It has no arrow and no buttons: a click shows the
+detail, and what can be done is there. One nothing is done to is `muted`, but
+not its tick and what the row says about it. Deciding about one goes on to the next
+undecided one. Arrow keys go through the list, space plays; what a detail has to
+load waits until an entry is settled on (`settled.ts`). Sorting an artist's songs
+(`views/SortArtistView.vue`), the matches of many albums, the import, the
+history, missing songs, the trash and songs assigned one by one
+(`views/TagSongsView.vue`) are built this way. `EntryList.vue` keeps
+track of the current entry: once it has left the list, the one that took its
+place. An entry made of others, such as many albums tagged at once in the
+history, lists them in its detail; one of them takes the place of that detail,
+with a way back to it.
+Two or three ways to do a thing that need explaining are cards beside each other,
+each with what it does and when it is the right one (`SortHow.vue`), instead of a
+segmented control. What a run changes in numbers is before and after in large
+figures, with the names behind them (`SortAlbumSum.vue`). Songs that move
+are one list, each with the album it leaves and what becomes of that
+(`SortOriginLine.vue`); an album several of them leave says it once, as a heading
+above them.
+Sorting many artists (`views/SortArtistsView.vue`) is picked from an
+`AlbumWorklist.vue`. In the result the rows are the artists, and the detail has
+all albums of one below each other (`SortArtistDetail.vue`): mostly it is one
+album, not worth another level.
+The tool is part of the address (`/tools/missing`), every tool stays mounted, and a tab carries a count of
+what waits on its tool, so there is a reason to open it without opening it
+first.
+
+Tags & files, the first tab, is an overview instead
+(`components/tools/TagOverviewSection.vue`). On top are the steps for tidying
+up a collection (`TidySteps.vue`), one line each in the order that makes the
+next one easier: number or tick, name, how far it is. One is open
+(`TidyStepBody.vue`), the next that waits for somebody or the one running, with
+the same three numbers in every step (put right, already fine, needs you), up to
+three of its findings, and its buttons. Only the next step's main button is
+filled, and a button says what it does, with the number or the value ("Look at
+38 new names", never "Continue"). A finding has the clear fix right on it and
+"Leave as is"; what takes more than a click leads to its page. Findings are
+`TidyFind.vue`: a `ListRow.vue` with its buttons beside it, below the name where
+it is narrow, and no detail, as there are three at most. Done, skipped
+and left count as settled. Once all are, the steps are one line, which also says
+what came since, and they can be put away for the account.
+Below are the albums as covers, each a link to the page it is put right on, with
+chips that carry a count over them - first all albums and all incomplete ones,
+then after a hairline each thing that can be lacking. Between them a chip with
+an arrow leads to the songs that sound like another one: a link, not a filter.
+Beside them is the history by day, on a wide page with almost half of it: there
+its detail is beside its list. A tool with something to work through starts
+from what is there to do, in pictures, not from a column of buttons.
+
+Many songs to decide on (`views/TagSongsView.vue`) are a list with the choice
+beside it, in groups picked with counting chips; settling one goes on to the
+next. What to choose from are rows too (`ListRow.vue` with `pickable`): a click
+anywhere picks one, which gets a filled tick in place of the circle, and what
+tells them apart is on the right (`SongChoices.vue`, `SongThere.vue`,
+`SongOptionCard.vue`). Only its cover and a button of its own do something else.
+An album's track list is no such list but a small table (`TrackRows.vue`), and
+only what is in doubt is asked: a song that is clear is a line, not a choice. The
+exceptions are one menu below, "None of these", in whole sentences that say what
+happens, and only those that apply (`SongAssignDetail.vue`). The songs that sound like another one are such a list, under the check
+that finds them and one bar for the whole library. What a song's tags say is
+struck through, with what it sounds like below. What is chosen carries a check,
+in the list too, and says that it is written on saving. Of several files of a song
+the one to stay is clicked, which goes on to the next song; each then says what
+becomes of it, and saving does both (`SongThere.vue`). No button there acts on
+"this file": next to a chosen one it is not clear which is meant.
+
+Import (`components/tools/ImportSection.vue`) is there only where there is an
+import folder. It shows one group at a time, by what there is to do about its
+albums, picked with chips that carry a count: a first import can be thousands
+of albums, and five lists below each other were too much to start with. Each
+group has one filled button that acts on all of it or on what is ticked, and
+says how many that is. A row says in a few words what sets the album apart
+("8 new, 4 already there"); beside the list are the reasons one by one, the
+tracks of the album it joins, and the way to its page. On that page a
+song the library has says so in its row, and beside the list how the two files
+compare, with a tick to replace the old one; what Beacon suggests is in `primary`, never ticked by
+itself.
+
+A list for acting on many albums is `components/tools/AlbumWorklist.vue` with
+`ListRow.vue`, for the import and for what a search at MusicBrainz found alike
+(`views/TagBulkView.vue`): groups as chips, one filled button that names its
+count, ticks, search, a virtual list on the page's own scroll, the detail beside it. A choice that sorts the albums into other
+groups sits beside the chips. Doubtful ones are never part of "all". On the
+overview's covers the ticks show on hover, on focus and once one is set, and
+always on touch.
+
+The page an album's tags are edited on (`components/tagging/TagBench.vue`, for
+an album of the library and for one in the import folder alike) is a
+workbench. The editions stay on the left, as cards of one height with the cover
+filling it; what does not fit on a line is cut and said on hover. On the right
+comes first whether it is the album at all, in a sentence and in numbers; what
+would change is folded to a line that names what is replaced before what is
+added, below the choice to only fill in what is missing. Then come the edition's songs disc by disc, as
+a list with one of them beside it (`TagCompare.vue`, `EntryList.vue`): a row says
+which track a file was taken for and whether it is that song, a missing one is
+muted and has nothing to play, and files without a track are groups of their own
+below. The detail (`TagCompareDetail.vue`) has the file and the track beside each
+other, another track for it, what it sounds like, what is written into it, and
+the ways to clear or delete it. What was typed by hand is looked over in the same
+kind of list (`TagReview.vue`). The artist stands in a row only where it is not
+the album's (`ownArtist`).
+An edition that adds nothing says what the album still lacks, and the button that
+saves is "Leave as is" then.
+A page opened from the tools has its way back at the left of that bar, always
+called "Back" (`PageFoot.vue`): not above the title, and not a second one beside
+the other buttons.
+Where it is narrow the editions are a strip above. Each side scrolls on
+its own, and there is one bar of buttons at the foot that stays in reach. The new
+cover lights the top of the page, blurred and faint enough for text to stay on
+the theme's colours. Old against new looks the same everywhere (`TagChange.vue`):
+only the words that differ are marked, new ones in `success`, old ones struck
+through and muted. Files that move are two folder trees by the same rule
+(`PathTrees.vue`), old beside new, below each other where it is narrow.
 
 ## Surfaces
 
@@ -364,7 +494,7 @@ separating anything.
 
 In a two-column grid there is no `+` to use, since each row is two cells:
 draw the border on both cells and clear it on the first row
-(`> :nth-child(-n + 2)`). See `SongInfoDialog.vue`.
+(`> :nth-child(-n + 2)`). See `InfoRows.vue`.
 
 Resist a second, quieter divider colour for "there are a lot of these" - it
 was tried in the track-info dialog and only made that dialog the one place
@@ -381,12 +511,12 @@ inside a panel wears, so it brings its own hairline and there is no
 `<v-divider />` beside it: titling a section costs the menu no height it was
 not already spending on a separator.
 
-| Section    | What belongs in it                              | Entries today                                                       |
-| ---------- | ----------------------------------------------- | ------------------------------------------------------------------- |
-| Playback   | What comes out of the speakers, and when        | Play / Play all, Play next, Add to queue, Song Radio / Artist Radio |
-| Library    | What is still true tomorrow                     | Add to playlist, Rename, Delete, Add to library, Download           |
-| Navigation | Somewhere else in the app                       | Go to album, Go to artist                                           |
-| Dialogs    | Opens something over the page instead of acting | Show image, Info                                                    |
+| Section    | What belongs in it                              | Entries today                                                                        |
+| ---------- | ----------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Playback   | What comes out of the speakers, and when        | Play / Play all, Play next, Mix in, Add to queue, Preview, Song Radio / Artist Radio |
+| Library    | What is still true tomorrow                     | Add to playlist, Rename, Delete, Add to library, Download, Copy path                 |
+| Navigation | Somewhere else in the app                       | Go to album, Go to artist                                                            |
+| Dialogs    | Opens something over the page instead of acting | Show image, Info                                                                     |
 
 Within Playback the order is when it plays: now, next, at the end - and then
 the Radio entry, which is the one that conjures a queue rather than adding to
@@ -400,6 +530,10 @@ entry.
 The split that keeps getting redrawn by hand is Add to queue vs. Add to
 playlist. They sound alike and belong in different sections: the queue is
 undone by playing something else, a playlist is not.
+
+The tools' rows have these menus too. A song still in the import folder is in
+no library, so its menu is short: Preview, Copy path, Go to album. A right-click
+into a text field keeps the browser's own menu, for pasting.
 
 Two actions fetch files and must not look alike. "Add to library"
 (`mdi-import`) brings an added server's music into Beacon's own library;
@@ -482,8 +616,10 @@ sits the release type ("Single", "Album · Compilation") rather than a plain
 "Album"; under the meta line, label, edition and reissue year as small
 tonal chips, then the album's Wikipedia paragraph (three lines before "Show
 more"), then Play, Shuffle and Preview (`PreviewButton.vue`, tonal like
-Shuffle; a playlist page has Play and Preview), and last "Missing songs",
-tonal too. The header's height is a minimum, so an
+Shuffle; a playlist page has Play and Preview), then "Missing songs",
+the download and last "Edit tags", tonal too; on a narrow window they wrap.
+What works on the album is a pill down here; the controls at the top right
+are for the favourite, the rating and the background. The header's height is a minimum, so an
 expanded paragraph grows it rather than spilling out.
 
 The missing songs it shows (`MissingSongRow.vue`) sit in the track list at
@@ -755,6 +891,15 @@ to its left in Electron only. The Beacon mark heads the nav rail at the bar's
 height, so the two read as one strip, and the rail's collapse toggle sits at
 the bottom with Settings - chrome, not a destination.
 
+At its right end an icon appears while Beacon's own library is working on
+something, or when something ended that nobody has ticked off yet
+(`components/tasks/`). It is there for administrators only and goes away by
+itself: nothing else moves in beside it. Its badge gives the number, amber as
+everywhere and red once something failed; what got through is in the list
+without counting. The list behind it is a menu, a row
+per job: what it is, what it is about and how far, the thin bar of
+`ToolProgress.vue`, and stopping as an icon.
+
 ## Overriding a child component's own styles
 
 A class you put on a child component lands on that component's **root
@@ -792,6 +937,16 @@ one fact and stays plain text - chipping those turns a spec sheet into
 confetti. A list of identifiers (ISRC) stays text too: it is there to be
 copied, not scanned.
 
+Every field that is typed or picked in is `variant="solo-filled"`: text
+fields, selects, comboboxes, text areas. `outlined` is for `v-btn-toggle`,
+not for fields. A bare `<input>`, where a list has too many rows for a
+Vuetify field in each (`TagSongRow.vue`), takes the same filled look.
+
+Where a view can be edited, its own rows turn into fields: same place, same
+order, same text size, and what cannot be edited stays. A song's info dialog
+does this (`InfoRows.vue`, `TagField.vue` with `in-row`). A changed field has
+a `primary` edge on its left and the old value below it.
+
 What a multiple `v-select` has picked is chips (`chips`, `closable-chips`
 or a `#chip` slot with the same look), whatever the values are - the lyrics
 providers, the accounts in the casting permissions, the formats per
@@ -804,6 +959,15 @@ just not removable.
 
 A `v-switch` is never `inset`: the app's switches are the plain track and
 thumb, the same in settings and on the tools page.
+
+## A choice of a few
+
+`SegmentedControl.vue`, for two to four options with short names, with an
+`icon` each where that helps telling them apart. What an option does is shown
+once below it, for the one chosen, rather than under every option: the file
+paths (`LibraryPathSetting.vue`) show a few songs in the folders the
+chosen pattern makes. The songs are fixed ones that tell the options apart;
+what a library happens to hold seldom does.
 
 ## Advice on a setting
 
@@ -833,7 +997,8 @@ and is weighing compatibility instead.
 A section whose settings do not simply belong to the account says so with
 icons at the end of its heading, `components/settings/SettingScopes.vue` in
 a `.section-head` row: this device only (`scope: 'device'`), all accounts
-(`scope: 'everyone'`, what an administrator sets, a shield), synced with the paired
+(`scope: 'everyone'`, what an administrator sets, a shield; `'server'` for what
+reaches the media server's other accounts, a scan), synced with the paired
 Beacon server (`shared: '<account setting>'`, or `synced` for something with
 its own record of that), and lent by that server and changed there (`lent`).
 A setting of the account carries nothing: that is most of them, and marking
@@ -842,11 +1007,14 @@ the rule would only be noise.
 Only icons, so a heading stays a heading; what each one means is its
 tooltip and its accessible name, with `open-on-click` for a phone, the way
 the info buttons do it. While every setting of a section holds alike, the
-icon sits at the end of the section heading. Where they differ (Playback,
-Appearance), the section heading carries none, and each setting carries its
-own at the end of its own heading (`part` with the setting's `id`): the
-label row, or for a select or a switch that is its own heading, the row of
-the control. The marks sit outside the `h2`, so the heading's name is the
+icon sits at the end of the section heading, once, and not at the settings
+too. Where they differ (Playback, Online services), the section heading
+carries none, and each setting carries its own at the end of its own heading
+(`part` with the setting's `id`): the label row, or for a field, a select or a
+switch that is its own heading, the row of the control
+(`.setting__scoped-row`). The list given is what is on show for this account:
+a setting that is hidden must not keep the section from its mark, and one that
+is there must not be left out, an administrator's key among them. The marks sit outside the `h2`, so the heading's name is the
 title alone.
 
 `everyone` is the installation's, so on the desktop app, whose backend
@@ -867,7 +1035,7 @@ Width, by what the dialog is for:
 | 460-480     | a form that opens with `ChoiceTiles` - a playlist, a key |
 | 560-720     | something to read - shortcuts, privacy, a track's fields |
 | 820-920     | a list or a long document - Discover, release notes      |
-| 1080        | the help, whose contents column sits beside the page     |
+| 1080-1100   | the help with its contents column, albums side by side   |
 
 Height is **one value, not a judgement call**: a dialog whose content can be
 arbitrarily long wears `.beacon-dialog`, which caps it at
@@ -1010,7 +1178,10 @@ inputs.
   wash behind it: the head is one flat surface. Private or public is two tiles
   saying who sees it (`PlaylistVisibility.vue`), not a switch; the chosen one
   is marked by its outline and icon, not a fill. `ChoiceTiles.vue` is that
-  control for any choice between a few things that need a line of explanation.
+  control for any choice between a few things that need a line of explanation,
+  `stacked` where that is a sentence or two.
+- What only holds for one long job is asked in the dialog that starts it
+  (`TagSearchDialog.vue`), not set on the page beside its button.
 - Signing in to a media server looks the same on the login page and in the
   dialog that adds another one: `components/auth/` has the tiles with the
   servers' logos (`ServerTypeTiles.vue`), the Quick Connect code with its copy

@@ -17,10 +17,11 @@ import logging
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
 
 import httpx
 
-from core.deezer import pick_album, pick_preview, plain
+from core.deezer import bare_titles, pick_album, pick_preview, plain, telling_titles
 from lyrics.shared import USER_AGENT
 
 logger = logging.getLogger("connect.itunes")
@@ -37,6 +38,8 @@ _COUNTRY = re.compile(r"[a-z]{2}")
 _DEFAULT_COUNTRY = "us"
 
 _SEARCH_LIMIT = 25
+# Genres come in the store's language otherwise.
+_ENGLISH = "en_us"
 # Apple's ceiling for one answer.
 _MAX_LIMIT = 200
 
@@ -159,21 +162,43 @@ async def get_preview(artist: str, title: str, country: str) -> str | None:
     return found["previewId"] if found else None
 
 
-async def get_artist_top(artist: str, limit: int, country: str) -> list[dict]:
+# How many artists of one name are looked at, a request each.
+_NAMESAKES = 4
+
+
+async def get_artist_top(
+    artist: str, limit: int, country: str, titles: Iterable[str] = ()
+) -> list[dict]:
     """An artist's most popular songs, each once whatever versions there are.
-    None of a similar name's: only the artist called just that."""
+    None of a similar name's: only the artist called just that. `titles` are
+    the artist's own, for a name several share: the one who has most of them."""
     results, country = await _ask(
         "/search", country, term=artist, entity="musicArtist", limit=_SEARCH_LIMIT
     )
     wanted = plain(artist)
-    artist_id = next(
-        (r["artistId"] for r in results if plain(r.get("artistName") or "") == wanted), None
-    )
-    if not artist_id:
+    named = [
+        r["artistId"]
+        for r in results
+        if r.get("artistId") and plain(r.get("artistName") or "") == wanted
+    ]
+    if not named:
         return []
-    results, country = await _ask(
-        "/lookup", country, id=artist_id, entity="song", limit=min(limit * 4, _MAX_LIMIT)
-    )
+    ours = telling_titles(titles := list(titles), artist)
+    if titles:
+        results, most = [], 0
+        for artist_id in named[:_NAMESAKES]:
+            songs, country = await _ask(
+                "/lookup", country, id=artist_id, entity="song", limit=_MAX_LIMIT
+            )
+            theirs = bare_titles(
+                song.get(key) or "" for song in songs for key in ("trackName", "collectionName")
+            )
+            if len(ours & theirs) > most:
+                results, most = songs, len(ours & theirs)
+    else:
+        results, country = await _ask(
+            "/lookup", country, id=named[0], entity="song", limit=min(limit * 4, _MAX_LIMIT)
+        )
     unique: dict[str, dict] = {}
     for song in _songs(results, country):
         unique.setdefault(plain(song["title_short"]), song)
@@ -186,6 +211,41 @@ async def get_artist_top(artist: str, limit: int, country: str) -> list[dict]:
         }
         for song in list(unique.values())[:limit]
     ]
+
+
+async def search_songs(artist: str, title: str, country: str) -> tuple[list[dict], str]:
+    """Apple's own entries, best hit first, and the store they are from."""
+    return await _ask(
+        "/search",
+        country,
+        term=f"{artist} {title}",
+        entity="song",
+        limit=_SEARCH_LIMIT,
+        lang=_ENGLISH,
+    )
+
+
+async def lookup(albums: list[int], country: str, songs: bool = False) -> tuple[list[dict], str]:
+    """Albums by their ids, with all their songs if asked."""
+    more = {"entity": "song", "limit": _MAX_LIMIT} if songs else {}
+    ids = ",".join(map(str, albums))
+    return await _ask("/lookup", country, id=ids, lang=_ENGLISH, **more)
+
+
+async def find_albums(artist: str, title: str, country: str) -> tuple[list[dict], str]:
+    """search_albums() in English, and the store they are from."""
+    term = f"{artist} {title}".strip()
+    return await _ask(
+        "/search", country, term=term, entity="album", limit=_SEARCH_LIMIT, lang=_ENGLISH
+    )
+
+
+async def search_albums(artist: str, title: str, country: str) -> list[dict]:
+    """Apple's own entries, best hit first."""
+    results, _ = await _ask(
+        "/search", country, term=f"{artist} {title}", entity="album", limit=_SEARCH_LIMIT
+    )
+    return results
 
 
 async def get_album(artist: str, title: str, country: str) -> dict | None:

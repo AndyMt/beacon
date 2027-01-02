@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAuthStore } from '../auth'
 import { useConnectStore } from '../connect'
+import { useTurnsStore } from '../turns'
 import { useLibraryStore } from '../library'
 import { useLibraryFoldersStore } from '../libraryFolders'
 import { usePlaybackStore } from '../playback'
-import { getHealth, postConfig } from '@/services/connect/config'
+import { getHealth, postConfig, postSignOut } from '@/services/connect/config'
 import { ConnectApiError } from '@/services/connect/http'
 import { internalAddressOf } from '@/services/internalAddresses'
 import { signInToOwnLibrary, signOutOfOwnLibrary } from '@/services/connect/ownLibrary'
@@ -14,8 +15,9 @@ import type { SubsonicClient } from '@/services/subsonic/client'
 import type { Album, Song } from '@/types/library'
 
 vi.mock('@/services/connect/config', () => ({
-  postConfig: vi.fn().mockResolvedValue({ status: 'ok' }),
+  postConfig: vi.fn().mockResolvedValue({ status: 'ok', session: 'key-1' }),
   getHealth: vi.fn(),
+  postSignOut: vi.fn(),
 }))
 vi.mock('@/services/audioEngine', () => ({ getAudioEngine: vi.fn(() => ({ stop: vi.fn() })) }))
 vi.mock('@/services/connect/ownLibrary', async (importActual) => ({
@@ -56,9 +58,10 @@ describe('auth session handling', () => {
     localStorage.clear()
     vi.clearAllMocks()
     vi.restoreAllMocks()
-    vi.mocked(postConfig).mockResolvedValue({ status: 'ok' })
+    vi.mocked(postConfig).mockResolvedValue({ status: 'ok', session: 'key-1' })
     vi.mocked(signInToOwnLibrary).mockResolvedValue(null)
     vi.mocked(signOutOfOwnLibrary).mockResolvedValue({})
+    vi.mocked(postSignOut).mockResolvedValue()
     vi.mocked(getHealth).mockResolvedValue({
       ffmpeg: true,
       navidrome_configured: true,
@@ -182,6 +185,45 @@ describe('auth session handling', () => {
     })
   })
 
+  describe('the session', () => {
+    const form = { serverUrl: 'https://music.example', username: 'thomas', password: 'secret' }
+
+    it('is what connect hands out, and is not kept on this device', async () => {
+      const auth = useAuthStore()
+      stubAdminLookup()
+      await auth.login(form)
+      expect(auth.sessionId).toBe('key-1')
+      expect(localStorage.getItem(STORAGE_KEY)).not.toContain('key-1')
+    })
+
+    it('is asked for once by everybody who finds it gone', async () => {
+      const auth = useAuthStore()
+      stubAdminLookup()
+      await auth.login(form)
+      vi.mocked(postConfig).mockClear()
+      await Promise.all([auth.signInAgain(), auth.signInAgain()])
+      expect(postConfig).toHaveBeenCalledOnce()
+      await auth.signInAgain()
+      expect(postConfig).toHaveBeenCalledTimes(2)
+    })
+
+    it('stays gone for somebody who signed out meanwhile', async () => {
+      const auth = useAuthStore()
+      stubAdminLookup()
+      await auth.login(form)
+      let answer!: () => void
+      vi.mocked(postConfig).mockReturnValueOnce(
+        new Promise((resolve) => (answer = () => resolve({ status: 'ok', session: 'key-2' }))),
+      )
+      const again = auth.signInAgain()
+      await auth.logout()
+      answer()
+      await expect(again).rejects.toThrow()
+      expect(auth.sessionId).toBe('')
+      expect(auth.authenticated).toBe(false)
+    })
+  })
+
   describe('access through a login page', () => {
     const form = { serverUrl: 'https://music.example', username: 'thomas', password: 'secret' }
     const access = { kind: 'basic' as const, username: 'me', password: 'app' }
@@ -210,7 +252,7 @@ describe('auth session handling', () => {
     it("opens the account's access with the password, and the next start with the key", async () => {
       vi.mocked(postConfig)
         .mockRejectedValueOnce(loginPage)
-        .mockResolvedValue({ status: 'ok', access_key: 'key' })
+        .mockResolvedValue({ status: 'ok', session: 'key-1', access_key: 'key' })
       await useAuthStore().login(form)
       expect(sent(1)).toMatchObject({ password: 'secret' })
 
@@ -235,7 +277,11 @@ describe('auth session handling', () => {
 
     it('forgets the key on logout and on signing in to another server', async () => {
       const auth = useAuthStore()
-      vi.mocked(postConfig).mockResolvedValueOnce({ status: 'ok', access_key: 'key' })
+      vi.mocked(postConfig).mockResolvedValueOnce({
+        status: 'ok',
+        session: 'key-1',
+        access_key: 'key',
+      })
       await auth.login({ ...form, access })
       await auth.login({ ...form, serverUrl: 'https://other.example' })
       expect(sent(1)).not.toHaveProperty('access_key')
@@ -252,7 +298,11 @@ describe('auth session handling', () => {
     it('sends what the form says and remembers what connect made of it', async () => {
       const auth = useAuthStore()
       stubAdminLookup()
-      vi.mocked(postConfig).mockResolvedValue({ status: 'ok', internal_url: 'http://nd:4533' })
+      vi.mocked(postConfig).mockResolvedValue({
+        status: 'ok',
+        session: 'key-1',
+        internal_url: 'http://nd:4533',
+      })
 
       await auth.login({ ...form, internalUrl: 'http://nd:4533/' })
 
@@ -261,7 +311,7 @@ describe('auth session handling', () => {
       )
       expect(internalAddressOf('https://music.example')).toBe('http://nd:4533')
 
-      vi.mocked(postConfig).mockResolvedValue({ status: 'ok' })
+      vi.mocked(postConfig).mockResolvedValue({ status: 'ok', session: 'key-1' })
       await auth.login({ ...form, internalUrl: '' })
       expect(postConfig).toHaveBeenLastCalledWith(expect.objectContaining({ internal_url: '' }))
       expect(internalAddressOf('https://music.example')).toBe('')
@@ -305,8 +355,16 @@ describe('auth session handling', () => {
       auth.sessionId = 'session-abc'
       auth.userId = 'user-1'
 
+      // While the key is still there to be named, and without waiting.
+      let named = ''
+      vi.mocked(postSignOut).mockImplementation(() => {
+        named = auth.sessionId
+        return new Promise(() => {})
+      })
+
       await auth.logout()
 
+      expect(named).toBe('session-abc')
       expect(localStorage.getItem(STORAGE_KEY)).toBeNull()
       expect(auth.authenticated).toBe(false)
       expect(auth.password).toBe('')
@@ -423,6 +481,24 @@ describe('auth session handling', () => {
       await auth.login(form)
 
       expect(builtFrom(auth.credential, 'account-pw')).toBe(true)
+    })
+
+    it('calls off what waits in the library while the sign-in still holds', async () => {
+      const auth = useAuthStore()
+      for (const store of [useLibraryStore(), usePlaybackStore(), useConnectStore()])
+        vi.spyOn(store as { resetForLogout: () => void }, 'resetForLogout').mockImplementation(
+          () => {},
+        )
+      const order: string[] = []
+      vi.spyOn(useTurnsStore(), 'resetForLogout').mockImplementation(async () => {
+        await Promise.resolve()
+        order.push('called off')
+      })
+      vi.mocked(signOutOfOwnLibrary).mockImplementation(async () => order.push('signed out'))
+      storeCredentials()
+      auth.health = { session_server_software: 'beacon' } as typeof auth.health
+      await auth.logout()
+      expect(order).toEqual(['called off', 'signed out'])
     })
 
     it("revokes the sign-in's password on logout, and logs out even when that fails", async () => {

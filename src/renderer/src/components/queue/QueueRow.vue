@@ -48,7 +48,12 @@
       <div class="text-body-small text-medium-emphasis queue-row__subtitle">
         <!-- Its links are not draggable, or grabbing the row by its artist
            - would drag the link instead of the row. -->
-        <artist-credit :credit="song.artist" :artist-id="song.artistId" class="queue-row__artist" />
+        <artist-credit
+          :credit="song.artist"
+          :artist-id="song.artistId"
+          :credits="song.credits"
+          class="queue-row__artist"
+        />
         <!-- A party guest's wish: who asked for it, so the host can tell
          - their own queue from the guests'. -->
         <span
@@ -143,14 +148,16 @@ export default {
       return this.index === this.playbackStore.currentIndex
     },
     lockedNext() {
-      return this.index === this.playbackStore.lockedNextIndex
+      return this.playbackStore.lockedIndexes.includes(this.index)
     },
-    /** isCurrent says where the queue stands; this says whether that is
-     * also what's coming out of the speakers. The two only differ while a
-     * radio station is playing, which interrupts the queue without
-     * discarding it (see the playback store's currentSong). */
+    /** isCurrent says where the queue stands; this says whether the row is
+     * what's coming out of the speakers. The two differ while a radio
+     * station is playing, which interrupts the queue without discarding it
+     * (see the playback store's currentSong), and while a picked song waits
+     * to fade in. */
     audible() {
-      return this.isCurrent && this.playbackStore.radioStation == null
+      const { heardIndex, radioStation } = this.playbackStore
+      return this.index === heardIndex && radioStation == null
     },
     repeatingOne(): boolean {
       return this.playbackStore.repeatMode === 'one'

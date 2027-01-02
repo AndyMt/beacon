@@ -121,7 +121,10 @@ _WIKI_LANG_RE = re.compile(r"^[a-z]{2,3}$")
 _WIKI_FALLBACK_LANG = "en"
 _TIMEOUT = 15.0
 
-_client = httpx.AsyncClient(timeout=_TIMEOUT, headers={"User-Agent": USER_AGENT})
+# MusicBrainz redirects from an entity to the one it was merged into.
+_client = httpx.AsyncClient(
+    timeout=_TIMEOUT, headers={"User-Agent": USER_AGENT}, follow_redirects=True
+)
 
 _MB_MIN_INTERVAL = 1.1
 _mb_lock = asyncio.Lock()
@@ -542,7 +545,7 @@ async def _summary_from_ref(ref: dict, lang: str) -> dict | None:
     return await _fetch_wikipedia_summary(*article) if article else None
 
 
-async def get_artist_bio(name: str, lang: str) -> dict | None:
+async def get_artist_bio(name: str, lang: str, mbid: str = "") -> dict | None:
     """The opening paragraph of `name`'s Wikipedia article, in `lang` where
     that Wikipedia has one and in English otherwise: `{text, url, lang}`,
     `lang` being the one the text is actually in. None when there's nothing
@@ -551,10 +554,12 @@ async def get_artist_bio(name: str, lang: str) -> dict | None:
     Cached per artist *and* requested language, since a German reader and
     an English one get different articles for the same artist. A failed
     lookup is not cached (same rule as resolve_mbid()); a genuine "no
-    article" is, for _BIO_TTL_SECONDS like any other answer."""
+    article" is, for _BIO_TTL_SECONDS like any other answer.
+
+    `mbid` as in fanart.get_artist_art()."""
     if not _WIKI_LANG_RE.match(lang):
         lang = _WIKI_FALLBACK_LANG
-    mbid = await resolve_mbid(name)
+    mbid = mbid or await resolve_mbid(name)
     if not mbid:
         return None
 

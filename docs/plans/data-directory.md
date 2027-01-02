@@ -1,9 +1,10 @@
 # Plan: tidying the data directory
 
-Status: built 2026-12-15 on `feature/data-directory` (`core/store.py`,
+Status: built, released in 2.0.0 (2026-12-19) (`core/store.py`,
 `core/accounts.py`, `core/data_migration.py` in connect,
 `library/internal/datadir` in the library), tried on a copy of a real data
-directory, not yet in the image or the desktop app.
+directory.
+
 One migration moves what is there into a layout with a folder per server and
 user for what belongs to an account, and fewer, merged files for what belongs
 to the installation.
@@ -45,8 +46,9 @@ belong to a server already.
 
 ```
 data/
-  beacon.json            layout number, log level, radio stations, external
-                         sources, AudioMuse's address, this installation's ids
+  beacon.json            layout number, log level, external sources,
+                         AudioMuse's address, this installation's ids, the
+                         radio stations every account starts with
   secrets.json           API keys, the external sources' tokens (0600)
   servers/
     subsonic-music.example.com/
@@ -54,7 +56,8 @@ data/
                          Plex tokens' owners (hashed)
       users/
         thomas/
-          settings.json  the settings that follow the account
+          settings.json  the settings that follow the account, its radio
+                         stations (Jellyfin and Plex)
           secrets.json   linked servers, internal address, login page
                          access (0600)
     beacon/              accounts of the own library, whatever its port
@@ -66,7 +69,8 @@ data/
                          library-secret.key, backups/, cache/
   beacon-cache/          fanart/, fanart.json, radio-favicons/,
                          radio-station-info.json, recommendations.json,
-                         login-backdrops.json
+                         login-backdrops.json,
+                         musicbrainz-recordings.sqlite
   logs/                  connect.log
 ```
 
@@ -85,6 +89,14 @@ data/
   Navidrome does: "ß" and "ss" are two accounts. The old files had names
   fully casefolded; the migration finds the spelling again in the settings
   and the accounts seen.
+- **Radio stations** were one list for every account on Jellyfin and Plex. It
+  carries no owner, so it stays in `beacon.json` for good as what every
+  account starts with; an account's first change makes its own list
+  (`core/radio_stations.py`).
+- **A Plex account can have two folders.** Its settings lie under the address
+  it signs in at, its linked servers and radio stations under the server's id
+  (`plex://<id>`), which stays the same whichever address is used. Anything
+  that moves or removes an account has to take both.
 - **The play history stays one database.** The administrator's statistics ask
   across accounts, and a device key has to find its account. Removing a user
   means their folder and their rows there.

@@ -6,6 +6,8 @@
 import { useLinkedServersStore } from '@/stores/linkedServers'
 import { isOwnedBy } from '@/services/library/playlistOwnership'
 import { serverOf } from '@/services/serverIds'
+import { isExternalSourceSong } from '@/services/connect/externalSource'
+import { isExternalSong } from '@/services/playback/preview'
 import { usePlaybackStore } from '@/stores/playback'
 import { useLibraryStore } from '@/stores/library'
 import { useConnectStore } from '@/stores/connect'
@@ -16,6 +18,8 @@ import { useGroupVolumeStore } from '@/stores/groupVolume'
 import { useAutoplayStore } from '@/stores/autoplay'
 import { useFanartStore } from '@/stores/fanart'
 import { useLyricsStore } from '@/stores/lyrics'
+import { backingLines } from '@/services/lyrics/activeLine'
+import type { LyricLine } from '@/services/lyrics/parseLrc'
 import { speakerKey, useEqualizerStore } from '@/stores/equalizer'
 import { sanitizeFolderIds, useLibraryFoldersStore } from '@/stores/libraryFolders'
 import { useLightsStore } from '@/stores/lights'
@@ -23,6 +27,16 @@ import { discoverBridges, getLights, type LightsUpdate } from '@/services/connec
 import { PartyRefusal, usePartyStore } from '@/stores/party'
 import { getArtistArt, fanartSource } from '@/services/connect/fanart'
 import { EQ_PRESET_NAMES, EQ_PRESETS, sanitizeSetting } from '@/services/equalizer'
+import { useAudioMuseStore } from '@/stores/audiomuse'
+import { getSonicThemes } from '@/services/connect/audiomuse'
+import { drawSoundsLikeYou, homeMoods } from '@/services/library/sonicHome'
+import { infoRow, songDetailSections } from '@/services/library/songDetails'
+import { canPathTo } from '@/services/playback/sonicActions'
+import {
+  loadServerQueue,
+  refreshServerQueueState,
+  saveServerQueueByHand,
+} from '@/services/playback/serverQueueSync'
 import type { Album, Artist, Playlist, RadioStation, Song } from '@/types/library'
 import type { DeviceType, DiscoveredDevice } from '@/services/connect/types'
 import { faviconSizeStep, RADIO_FAVICON_CACHE_VERSION } from '@/services/connect/radio'
@@ -78,6 +92,22 @@ export interface RemoteSong {
   /** Where the artist's name leads (the phone's artist page); null where
    * the server gave the song no artist id. */
   artist_id: string | null
+  /** False for a preview or a song from an external source: the media
+   * server knows nothing of it, so no playlist can hold it. */
+  in_library: boolean
+}
+
+/** Songs may be taken out of a playlist that is the user's own and not made
+ * by rules or by the server - what the phone view's page asks too. */
+/** With those sung in the background marked, which the phone leaves to the
+ * app to tell. */
+function linesForRemote(lines: LyricLine[]): (LyricLine & { backing?: boolean })[] {
+  const backing = backingLines(lines)
+  return lines.map((line, index) => (backing.has(index) ? { ...line, backing: true } : line))
+}
+
+function songsEditable(playlist: Playlist): boolean {
+  return isOwnedBy(playlist, useAuthStore().username) && !playlist.readonly
 }
 
 /** Deliberately NOT SubsonicClient.coverArtUrl() rewritten in place (an
@@ -97,8 +127,6 @@ export interface RemoteSong {
 function remoteCoverArtUrl(coverArtId: string | null): string | null {
   if (!coverArtId) return null
   const params = new URLSearchParams({ id: coverArtId })
-  const sessionId = useAuthStore().sessionId
-  if (sessionId) params.set('session', sessionId)
   return `/remote/cover-art?${params.toString()}`
 }
 
@@ -150,6 +178,7 @@ export function toRemoteSong(song: Song): RemoteSong {
     duration: song.duration,
     starred: song.starred,
     artist_id: song.artistId || null,
+    in_library: !isExternalSong(song) && !isExternalSourceSong(song),
   }
 }
 
@@ -193,6 +222,8 @@ function toRemoteArtist(artist: Artist) {
   return {
     id: artist.id,
     name: artist.name,
+    /** Which one, for an artist who shares the name. */
+    disambiguation: artist.disambiguation ?? null,
     album_count: artist.albumCount,
     starred: artist.starred,
     cover_art_url: remoteCoverArtUrl(artist.coverArtId),
@@ -297,7 +328,7 @@ async function loadHalf(view: LibraryTab, favorites: boolean): Promise<LibraryIt
     return library.visibleAlbums
   }
   if (view === 'artists') {
-    await library.fetchArtists()
+    await library.fetchArtistsWithStats()
     return library.visibleArtists
   }
   return library.visibleSongs
@@ -516,6 +547,20 @@ export async function handleRemoteCommand(
     case 'previous':
       await playback.playPrevious()
       return
+    case 'start-picked-now':
+      await playback.startPickedNow()
+      return
+    // `index` for the queue's song there, otherwise `songId`.
+    case 'mix-in': {
+      const kind = payload.kind === 'beatmix' ? 'beatmix' : 'crossfade'
+      if (payload.index != null) {
+        await playback.mixIn(Number(payload.index), kind)
+        return
+      }
+      const song = await resolveSong(String(payload.songId))
+      if (song) await playback.mixIn([song], kind)
+      return
+    }
     case 'seek':
       await playback.seek(Number(payload.position))
       return
@@ -581,11 +626,23 @@ export async function handleRemoteCommand(
     case 'queue-remove':
       playback.removeFromQueue(Number(payload.index))
       return
+    case 'queue-clear':
+      playback.clearQueue()
+      return
+    case 'server-queue-save':
+      if (!(await saveServerQueueByHand())) throw new Error('The queue was not saved')
+      return
+    case 'server-queue-load':
+      if (!(await loadServerQueue())) throw new Error('No queue was loaded')
+      return
+    // The phone opened its queue; another device may have saved since.
+    case 'server-queue-refresh':
+      await refreshServerQueueState()
+      return
     case 'queue-reorder':
       playback.reorderQueue(Number(payload.from), Number(payload.to))
       return
-    // The phone doesn't know which song the mix has locked in as next, so
-    // it names the target and the store works out the position.
+    // The phone names the target and the store works out the position.
     case 'queue-move': {
       const where = payload.where === 'end' ? 'end' : 'next'
       if (!playback.moveInQueue(Number(payload.index), where)) {
@@ -690,6 +747,46 @@ export async function handleRemoteCommand(
       }
       return
     }
+    case 'playlist-add':
+      await library.addToPlaylist(String(payload.playlistId), [String(payload.songId)])
+      return
+    case 'playlist-create':
+      await library.createPlaylist(String(payload.name), [String(payload.songId)])
+      return
+    // By position, as a playlist can hold a song twice - and only while that
+    // song is still there, as the list may have changed since the phone
+    // read it.
+    case 'playlist-remove': {
+      const playlist = await library.fetchPlaylist(String(payload.playlistId))
+      const index = Number(payload.index)
+      if (!songsEditable(playlist) || playlist.songs[index]?.id !== payload.songId) {
+        throw new Error('The playlist has changed')
+      }
+      await library.removeFromPlaylist(playlist.id, [index])
+      return
+    }
+    // Takes a removal back: the songs as the phone showed them before.
+    case 'playlist-restore': {
+      const songIds = Array.isArray(payload.songIds) ? payload.songIds.map(String) : []
+      if (songIds.length) await library.restorePlaylistSongs(String(payload.playlistId), songIds)
+      return
+    }
+    case 'play-discovery-radio': {
+      const song = await resolveSong(String(payload.songId))
+      if (song) await playback.startDiscoveryRadio(song)
+      return
+    }
+    case 'queue-path-to': {
+      const song = await resolveSong(String(payload.songId))
+      if (!canPathTo(song)) throw new Error('There is no path to this song')
+      await playback.queuePathTo(song!)
+      return
+    }
+    case 'play-home-mix':
+      await (payload.kind === 'theme'
+        ? playback.startThemeMix(String(payload.item))
+        : playback.startMoodMix(String(payload.item)))
+      return
     case 'play-song-radio': {
       const song = await resolveSong(String(payload.songId))
       if (song) await playback.startSongRadio(song)
@@ -993,6 +1090,48 @@ export async function resolveRemoteQuery(
         rediscover: shelf<Song>(4).map(toRemoteSong),
       }
     }
+    case 'rediscover-request':
+      return { items: (await library.fetchRediscoverSongs(30)).map(toRemoteSong) }
+    // Home's AudioMuse-AI rows, apart from home-request: they can take
+    // seconds, and the other shelves must not wait for them.
+    case 'sonic-home-request': {
+      if (!(await useAudioMuseStore().ensure())) return { moods: [], themes: [] }
+      // AudioMuse without its lyrics analysis has no themes to offer.
+      const [moods, themes] = await Promise.all([
+        homeMoods().catch(() => []),
+        getSonicThemes().catch(() => []),
+      ])
+      return { moods, themes }
+    }
+    case 'sounds-like-you-request': {
+      if (!(await useAudioMuseStore().ensure())) return { items: [] }
+      await library.fetchAllSongs()
+      return { items: (await drawSoundsLikeYou()).map(toRemoteSong) }
+    }
+    // The rows of the app's own info dialog, in the phone's language.
+    case 'song-info-request': {
+      const { locale, t } = detailFormatFor(payload.locale)
+      const detail = await library.client().getSongDetails(String(payload.songId))
+      return {
+        sections: songDetailSections(detail, locale).map((section) => ({
+          title: t(section.titleKey),
+          rows: section.rows.map((row) => {
+            const { label, value } = infoRow(row, t)
+            return { label, value }
+          }),
+        })),
+      }
+    }
+    // Every artist the song credits, for "Go to artist".
+    case 'song-artists-request': {
+      const songId = String(payload.songId)
+      const song = playback.queue.find((s) => s.id === songId) ?? (await resolveSong(songId))
+      return {
+        items: song
+          ? library.artistCredit(song.artist, song.artistId, song.credits).filter((part) => part.id)
+          : [],
+      }
+    }
     // Home's Discover shelf's own reroll: a fresh draw from the library,
     // without touching the shelves around it.
     case 'discover-request': {
@@ -1009,7 +1148,7 @@ export async function resolveRemoteQuery(
         return { source: null, backgrounds: [], is_artist: false }
       }
       try {
-        const art = await getArtistArt(song.artist)
+        const art = await getArtistArt(song.artist, library.namesakeMbid(song.artistId))
         const source = remoteFanartUrl(art?.background ?? null)
         if (!source) return { source: null, backgrounds: [], is_artist: false }
         return {
@@ -1044,17 +1183,22 @@ export async function resolveRemoteQuery(
       // Started, not awaited: a provider lookup takes longer than the
       // phone's query budget, so this answers "still loading" and the
       // phone asks again shortly (see routes/remote.py's QUERY_TIMEOUT).
-      if (lyrics.songId !== song.id && !lyrics.loading) void lyrics.ensureLoaded(song)
+      // Only for the song playing: a phone a moment behind would put the last
+      // one's lyrics on this screen.
+      if (song.id === playback.currentSong?.id && lyrics.songId !== song.id && !lyrics.loading) {
+        void lyrics.ensureLoaded(song)
+      }
       const ready = lyrics.songId === song.id
       return {
         song_id: song.id,
         synced: ready && lyrics.synced,
-        lines: ready ? lyrics.lines : [],
+        lines: ready ? linesForRemote(lyrics.lines) : [],
         credits: ready ? lyrics.credits : [],
         source: ready ? lyrics.source : null,
         offset: ready ? lyrics.offset : 0,
         loading: ready ? lyrics.loading : true,
         error: ready && lyrics.error,
+        key: ready ? usePartyStore().lyricsKey() : null,
       }
     }
     case 'equalizer-request': {
@@ -1109,6 +1253,22 @@ export async function resolveRemoteQuery(
         items: library.visiblePlaylists.map(toRemotePlaylist),
       }
     }
+    // What "Add to playlist" offers for one song, in the app's own order.
+    // The server's name rather than the app's note about it: the phone has
+    // a language of its own.
+    case 'playlist-choices-request': {
+      await library.fetchPlaylists()
+      return {
+        items: library
+          .playlistChoices(serverOf(String(payload.songId)))
+          .map(({ playlist, note }) => ({
+            id: playlist.id,
+            name: playlist.name,
+            other_server:
+              note === null ? null : useLinkedServersStore().nameOf(serverOf(playlist.id)),
+          })),
+      }
+    }
     case 'playlist-request': {
       const playlist = await library.fetchPlaylist(String(payload.playlistId))
       return {
@@ -1118,6 +1278,8 @@ export async function resolveRemoteQuery(
           comment: playlist.comment ?? null,
           cover_art_url: remoteCoverArtUrl(playlist.coverArtId),
           cover_art_id: playlist.coverArtId ?? null,
+          smart: playlist.smart,
+          songs_editable: songsEditable(playlist),
         },
         songs: playlist.songs.map(toRemoteSong),
       }
@@ -1158,7 +1320,6 @@ export async function resolveRemoteQuery(
       // the UI to grey the row out with a hint instead of pretending the
       // device isn't there.
       const typeOrder: DeviceType[] = ['sonos', 'airplay', 'chromecast', 'dlna']
-      const sessionId = useAuthStore().sessionId
       // Matches connectStore.isVolumeCapable() (see connect/routes/volume.py).
       const volumeCapableTypes = new Set<DeviceType>(['sonos', 'airplay', 'chromecast', 'dlna'])
       const flatten = (
@@ -1182,7 +1343,7 @@ export async function resolveRemoteQuery(
             in_use_by_song: d.in_use_by_song ?? null,
             // Held by another session rather than this window - the sheet
             // offers "Take over" for these instead of a plain add.
-            claimed: d.in_use_by_session_id != null && d.in_use_by_session_id !== sessionId,
+            claimed: !!d.in_use_by_other,
             needs_pairing: !!d.needs_pairing,
             volume_capable: volumeCapableTypes.has(type),
           }))

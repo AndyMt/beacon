@@ -37,18 +37,24 @@ func TestASearchIsStartedForTheLibrariesPickedAndRemembered(t *testing.T) {
 	}
 
 	// Within a single library is no choice.
-	scope := remembered(`{"libraries": [` + other + `], "within": true}`)
+	scope := remembered(`{"libraries": [` + other + `]}`)
 	if got := ids(scope); len(got) != 1 || got[0] != mustInt(t, other) || scope["within"] != false || scope["all"] != false {
 		t.Errorf("one library: %v", scope)
 	}
-	scope = remembered(`{"libraries": [` + other + `, ` + third + `], "within": true}`)
+	scope = remembered(`{"libraries": [` + other + `, ` + third + `]}`)
 	if len(ids(scope)) != 2 || scope["within"] != true || scope["all"] != false {
 		t.Errorf("two libraries: %v", scope)
 	}
 	// Every library picked is all of them, those added later included.
-	scope = remembered(`{"libraries": [1, ` + other + `, ` + third + `], "within": true}`)
+	scope = remembered(`{"libraries": [1, ` + other + `, ` + third + `]}`)
 	if len(ids(scope)) != 0 || scope["within"] != true || scope["all"] != true {
 		t.Errorf("all: %v", scope)
+	}
+	if _, out := e.do("PATCH", "/settings", as, `{"librariesApart": false}`); out["librariesApart"] != false {
+		t.Errorf("answered %v", out)
+	}
+	if scope = remembered(`{"libraries": []}`); scope["within"] != false || scope["all"] != true {
+		t.Errorf("no longer apart: %v", scope)
 	}
 	if code, _ := e.do("GET", "/duplicates?library=x", as, ""); code != http.StatusBadRequest {
 		t.Errorf("a bad library filter: %d", code)
@@ -57,9 +63,15 @@ func TestASearchIsStartedForTheLibrariesPickedAndRemembered(t *testing.T) {
 
 func TestACopyKeptOutOfSomeAccountsReachSaysWhose(t *testing.T) {
 	e := newEnv(t)
+	if err := e.store.SetSetting(t.Context(), store.SettingLibrariesApart, "off"); err != nil {
+		t.Fatal(err)
+	}
 	as := credentials(admin, adminPw)
 	group, keep := e.duplicatePair()
 	other := e.throwawayLibrary()
+	if _, list := e.do("GET", "/duplicates", as, ""); list["hidden"] != false {
+		t.Errorf("hidden: %v", list["hidden"])
+	}
 	for _, q := range []string{
 		`DELETE FROM user_library`,
 		`INSERT INTO user_library (user_id, library_id) SELECT id, 1 FROM user`,
@@ -116,6 +128,9 @@ func mustInt(t *testing.T, s string) int64 {
 // names everyone who sees another copy but not it, once, in name order.
 func TestEachCopySaysWhoseReachKeepingItLeaves(t *testing.T) {
 	e := newEnv(t)
+	if err := e.store.SetSetting(t.Context(), store.SettingLibrariesApart, "off"); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	as := credentials(admin, adminPw)
 	// The first copy is in library 1, the others moved below.
@@ -159,6 +174,31 @@ func TestEachCopySaysWhoseReachKeepingItLeaves(t *testing.T) {
 		copy := c.(map[string]any)
 		if got := copy["losingIfKept"].([]any); !slices.Equal(got, want[copy["id"].(string)]) {
 			t.Errorf("%s kept: %v, want %v", copy["path"], got, want[copy["id"].(string)])
+		}
+	}
+}
+
+func TestAStepWithHiddenDuplicatesTakesAnotherSearch(t *testing.T) {
+	e := newEnv(t)
+	as := credentials(admin, adminPw)
+	_, first := e.duplicatePair()
+	second := e.songID(e.song("E-" + store.NewID() + "/c.mp3"))
+	third := e.songID(e.song("F-" + store.NewID() + "/c.mp3"))
+	if _, err := e.store.DB().Exec(`UPDATE song SET library_id = ` + e.throwawayLibrary() + ` WHERE id = '` + third + `'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		songs  []string
+		hidden bool
+	}{{[]string{first, second, third}, true}, {[]string{first, third}, false}} {
+		if err := e.store.ReplaceDuplicates(t.Context(), []store.DuplicateGroup{{ID: "g", Kind: "tags", Suggested: first, SongIDs: c.songs}},
+			store.DuplicateScope{}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		_, list := e.do("GET", "/duplicates", as, "")
+		step := e.steps("GET", "", "")["duplicates"].(map[string]any)
+		if list["hidden"] != c.hidden || step["searched"] != !c.hidden {
+			t.Errorf("%d songs: hidden %v, searched %v", len(c.songs), list["hidden"], step["searched"])
 		}
 	}
 }

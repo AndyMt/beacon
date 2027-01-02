@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 import { makeSong } from '@/stores/__tests__/fixtures'
+import * as appleMusicApi from '@/services/connect/appleMusic'
 import * as audiomuseApi from '@/services/connect/audiomuse'
+import { ConnectApiError } from '@/services/connect/http'
 import * as deezerApi from '@/services/connect/deezer'
 import * as listenbrainzApi from '@/services/connect/listenbrainz'
 import {
@@ -12,6 +14,7 @@ import {
   opsFor,
   runBuilderSearch,
   saveProvider,
+  serviceMessage,
   type BuilderQuery,
 } from '../playlistBuilder'
 
@@ -24,6 +27,8 @@ function query(overrides: Partial<BuilderQuery> = {}): BuilderQuery {
     limit: 50,
     deezerGenre: 0,
     deezerPlaylist: null,
+    listenbrainzPlaylist: null,
+    chartCountry: 'DE',
     tag: '',
     artist: '',
     username: '',
@@ -237,44 +242,51 @@ describe('runBuilderSearch', () => {
 describe('defaultName', () => {
   it('names a listening history after its range', () => {
     expect(
-      defaultName(query({ source: 'listenbrainz', op: 'mytop', lbPeriod: 'year' }), t, []),
+      defaultName(query({ source: 'listenbrainz', op: 'mytop', lbPeriod: 'year' }), t, [], 'en'),
     ).toBe(t('listenbrainz.nameMyTop', { period: t('listenbrainz.periodYear') }))
   })
 
   it('names a Deezer chart after its genre, once the genre list knows it', () => {
     const genres = [{ id: 116, name: 'Rap/Hip Hop' }]
     const chart = query({ source: 'deezer', deezerGenre: 116 })
-    expect(defaultName(chart, t, genres)).toBe(
+    expect(defaultName(chart, t, genres, 'en')).toBe(
       t('deezer.nameGenreCharts', { genre: 'Rap/Hip Hop' }),
     )
-    expect(defaultName(chart, t, [])).toBe(t('deezer.nameCharts'))
+    expect(defaultName(chart, t, [], 'en')).toBe(t('deezer.nameCharts'))
     const overall = query({ source: 'deezer', deezerGenre: 0 })
-    expect(defaultName(overall, t, [{ id: 0, name: 'All' }, ...genres])).toBe(
+    expect(defaultName(overall, t, [{ id: 0, name: 'All' }, ...genres], 'en')).toBe(
       t('deezer.nameCharts'),
     )
   })
 
   it('names an AudioMuse list after what it was built from', () => {
-    expect(defaultName(query({ source: 'audiomuse', op: 'mood', sonicMood: 'happy' }), t, [])).toBe(
-      t('builder.nameMood', { mood: t('home.moods.happy') }),
-    )
+    expect(
+      defaultName(query({ source: 'audiomuse', op: 'mood', sonicMood: 'happy' }), t, [], 'en'),
+    ).toBe(t('builder.nameMood', { mood: t('home.moods.happy') }))
     expect(
       defaultName(
         query({ source: 'audiomuse', op: 'path', seedSong: roads, pathEnd: angel }),
         t,
         [],
+        'en',
       ),
     ).toBe(t('builder.namePath', { from: 'Roads', to: 'Angel' }))
     expect(
-      defaultName(query({ source: 'audiomuse', op: 'describe', description: ' rainy ' }), t, []),
+      defaultName(
+        query({ source: 'audiomuse', op: 'describe', description: ' rainy ' }),
+        t,
+        [],
+        'en',
+      ),
     ).toBe('rainy')
   })
 })
 
 describe('opsFor', () => {
   it('offers only what each service can build from', () => {
-    // Playlists are Deezer's, a listening history ListenBrainz's.
-    expect(opsFor('listenbrainz').map((option) => option.value)).not.toContain('playlist')
+    // Apple Music has nothing but its charts, a listening history is
+    // ListenBrainz's.
+    expect(opsFor('appleMusic').map((option) => option.value)).not.toContain('playlist')
     expect(opsFor('deezer').map((option) => option.value)).not.toContain('mytop')
   })
 })
@@ -293,5 +305,53 @@ describe('the remembered service', () => {
     // Offered until Beacon dropped it.
     localStorage.setItem('beacon.playlist-builder-provider', 'lastfm')
     expect(loadProvider()).toBeNull()
+  })
+
+  it('names an Apple Music chart after its country, in the given language', () => {
+    const chart = query({ source: 'appleMusic', chartCountry: 'DE' })
+    expect(defaultName(chart, t, [], 'fr')).toBe(
+      t('appleMusic.nameCharts', { country: 'Allemagne' }),
+    )
+  })
+})
+
+describe('the Apple Music chart', () => {
+  it('asks for the picked country, and needs one', async () => {
+    const getChart = vi.spyOn(appleMusicApi, 'getAppleChart').mockResolvedValue([])
+    const chart = query({ source: 'appleMusic', chartCountry: 'JP', limit: 70 })
+    expect(canSearch(chart, 0)).toBe(true)
+    expect(canSearch({ ...chart, chartCountry: '' }, 0)).toBe(false)
+    await fetchServiceTracks(chart)
+    expect(getChart).toHaveBeenCalledWith('JP', 70)
+  })
+})
+
+describe('a ListenBrainz playlist', () => {
+  const picked = { id: 'pl-1', title: 'Weekly Jams', owner: 'listenbrainz', changed: '' }
+
+  it.each(['playlist', 'mine'] as const)(
+    'is fetched by its id once one is picked, and names the result (%s)',
+    async (op) => {
+      const getTracks = vi.spyOn(listenbrainzApi, 'getListenbrainzTracks').mockResolvedValue([])
+      const search = query({ source: 'listenbrainz', op })
+      expect(canSearch(search, 0)).toBe(false)
+      const ready = { ...search, listenbrainzPlaylist: picked }
+      expect(canSearch(ready, 0)).toBe(true)
+      await fetchServiceTracks(ready)
+      expect(getTracks).toHaveBeenCalledWith(
+        expect.objectContaining({ op: 'playlist', playlist: 'pl-1' }),
+      )
+      expect(defaultName(ready, t, [], 'en')).toBe('Weekly Jams')
+    },
+  )
+})
+
+describe('serviceMessage', () => {
+  it('passes on a reason the user can act on, not that a service is down', () => {
+    const refused = new ConnectApiError('x', { detail: 'No such user' }, 404)
+    const down = new ConnectApiError('x', { detail: 'request failed:' }, 502)
+    expect(serviceMessage(refused, 'Not reachable')).toBe('No such user')
+    expect(serviceMessage(down, 'Not reachable')).toBe('Not reachable')
+    expect(serviceMessage(new Error('offline'), 'Not reachable')).toBe('Not reachable')
   })
 })

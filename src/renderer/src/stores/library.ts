@@ -2,15 +2,28 @@ import { defineStore } from 'pinia'
 import { i18n } from '@/i18n'
 import { useLibraryFoldersStore } from './libraryFolders'
 import { useLinkedServersStore } from './linkedServers'
-import type { Album, Artist, Genre, Playlist, Song } from '@/types/library'
-import { artistNameKey, splitCredit, type CreditPart } from '@/services/artistCredits'
+import { followSongFields, pickRaw, rawList } from '@/services/library/rawPass'
+import { SpellingCounter, genreKey, genresOf } from '@/services/library/songGenres'
+import type { Album, Artist, Genre, Playlist, Song, SongCredit } from '@/types/library'
+import {
+  artistNameKey,
+  creditedNames,
+  isVariousArtists,
+  splitCredit,
+  type CreditPart,
+} from '@/services/artistCredits'
 import {
   artistStatsByName,
   artistStatsKey,
   type ArtistStats,
   type ArtistStatsOf,
 } from '@/services/library/artistStats'
-import { mergeArtists, namesakesAmong, type Namesakes } from '@/services/library/mergeArtists'
+import {
+  guestsAmong,
+  mergeArtists,
+  namesakesAmong,
+  type Namesakes,
+} from '@/services/library/mergeArtists'
 import { mergeByName } from '@/services/library/mergeServers'
 import { isMapped, scopeFilter, type Coverage } from '@/services/library/folderScope'
 import { serverOf } from '@/services/serverIds'
@@ -95,7 +108,8 @@ export const useLibraryStore = defineStore('library', {
     /** The catalogue as browsing shows it: only the selected libraries. */
     visibleSongs(state): Song[] {
       const inScope = this.albumInScope
-      return inScope ? state.allSongs.filter((song) => inScope(song.albumId)) : state.allSongs
+      if (!inScope) return state.allSongs
+      return pickRaw(state.allSongs, (songs) => songs.filter((song) => inScope(song.albumId)))
     },
     visibleAlbums(state): Album[] {
       const inScope = this.albumInScope
@@ -191,19 +205,41 @@ export const useLibraryStore = defineStore('library', {
      * the number.
      */
     artistStatsByName(): Map<string, ArtistStats> {
-      return artistStatsByName(this.visibleSongs, this.namesakes)
+      const compilations = rawList(this.albums).filter(({ artist }) =>
+        creditedNames(artist).some(isVariousArtists),
+      )
+      return artistStatsByName(
+        this.visibleSongs,
+        this.namesakes,
+        new Set(compilations.map(({ id }) => id)),
+      )
     },
-    /** With one server there is only the name to go by. */
     namesakes(state): Namesakes {
-      return useLinkedServersStore().servers.length ? namesakesAmong(state.artists) : new Map()
+      return namesakesAmong([...state.artists, ...guestsAmong(state.allSongs, state.artists)])
+    },
+    /** Whether the name alone may find somebody else. The server's word for
+     * it counts too: a page opened by its address is ahead of the lists. */
+    sharesName(): (artist: Artist) => boolean {
+      return (artist) => !!artist.disambiguation || this.namesakes.has(artistNameKey(artist.name))
+    },
+    /** The MusicBrainz id of an artist who shares the name with another, for
+     * asking other services about the right one. Undefined for everybody
+     * else, whom they find by name. */
+    namesakeMbid(state): (artistId: string | null | undefined) => string | undefined {
+      return (artistId) => {
+        const artist = state.artists.find(({ id }) => id === artistId)
+        return artist && this.namesakes.has(artistNameKey(artist.name))
+          ? artist.musicBrainzId
+          : undefined
+      }
     },
     /** An artist's figures. Null until the catalogue is loaded, so that "not
-     * counted yet" is not shown as zero, and for one no song credits. */
+     * counted yet" is not shown as zero, and for one no song credits.
+     * The figures are read inside the function: counting them goes over every
+     * song, which a view that only hands this on should not pay for. */
     artistStatsOf(state): ArtistStatsOf {
       if (!state.allSongsLoaded) return () => null
-      const stats = this.artistStatsByName
-      const namesakes = this.namesakes
-      return (artist) => stats.get(artistStatsKey(artist, namesakes)) ?? null
+      return (artist) => this.artistStatsByName.get(artistStatsKey(artist, this.namesakes)) ?? null
     },
     /** Every artist's id by name, for splitCredit() - how a credit on a
      * song turns into one link per performer. By server: a song's artists
@@ -219,14 +255,34 @@ export const useLibraryStore = defineStore('library', {
       return servers
     },
     /** A song's artist line split into its performers - splitCredit()
-     * against the loaded artist list. */
-    artistCredit(): (credit: string, artistId?: string | null) => CreditPart[] {
-      return (credit, artistId = null) =>
-        splitCredit(
+     * against the loaded artist list. `credits` are the song's own. */
+    artistCredit(): (
+      credit: string,
+      artistId?: string | null,
+      credits?: readonly SongCredit[],
+    ) => CreditPart[] {
+      return (credit, artistId = null, credits = []) => {
+        const ids = this.artistIdsByServer.get(serverOf(artistId)) ?? new Map<string, string>()
+        // Of several artists of one name, the one the server means.
+        const meant = new Map<string, string>()
+        for (const name of creditedNames(credit)) {
+          const people = this.namesakes.get(name)
+          const id = [
+            credits.find((entry) => artistNameKey(entry.name) === name)?.id,
+            artistId,
+          ].find((id) => id && people?.some((person) => person.ids.has(id)))
+          if (id) meant.set(name, id)
+        }
+        if (!meant.size) return splitCredit(credit, ids, artistId)
+        return splitCredit(
           credit,
-          this.artistIdsByServer.get(serverOf(artistId)) ?? new Map<string, string>(),
+          {
+            has: (name) => meant.has(name) || ids.has(name),
+            get: (name) => meant.get(name) ?? ids.get(name),
+          },
           artistId,
         )
+      }
     },
     /** Home's most played songs, from the catalogue rather than the
      * server. There is no "most played songs" endpoint, and the stand-in
@@ -235,16 +291,21 @@ export const useLibraryStore = defineStore('library', {
      * rarely played. notePlayed() counts a play here as it happens, so the
      * list moves while the music does. */
     mostPlayedSongs(): Song[] {
-      return this.visibleSongs
-        .filter((song) => song.playCount > 0)
-        .sort((a, b) => b.playCount - a.playCount)
-        .slice(0, HOME_TOP_SONGS)
+      followSongFields(['playCount'])
+      return pickRaw(this.visibleSongs, (songs) =>
+        songs
+          .filter((song) => song.playCount > 0)
+          .sort((a, b) => b.playCount - a.playCount)
+          .slice(0, HOME_TOP_SONGS),
+      )
     },
     /** What "Sounds like you" draws its seeds from, on Home and in the
      * playlist builder. The main server's: one mix compares the songs of
      * one server, and whether AudioMuse is there is asked for that one. */
     soundsLikeYouPool(): Song[] {
-      return soundsLikeYouPool(this.visibleSongs.filter((song) => !serverOf(song.id)))
+      return soundsLikeYouPool(
+        pickRaw(this.visibleSongs, (songs) => songs.filter((song) => !serverOf(song.id))),
+      )
     },
     loading: (state): boolean => state.loadingCount > 0,
     /** What "Add to playlist" offers. Not filtered by owner: Jellyfin and
@@ -277,21 +338,21 @@ export const useLibraryStore = defineStore('library', {
      * anyway. See fetchGenres(), which just makes sure allSongs is
      * populated first. */
     genres(): Genre[] {
-      const byName = new Map<string, { albumIds: Set<string>; songCount: number }>()
-      for (const song of this.visibleSongs) {
-        if (!song.genre) continue
-        let entry = byName.get(song.genre)
-        if (!entry) {
-          entry = { albumIds: new Set(), songCount: 0 }
-          byName.set(song.genre, entry)
+      const counter = new SpellingCounter()
+      const albumIds = new Map<string, Set<string>>()
+      for (const song of rawList(this.visibleSongs)) {
+        for (const name of genresOf(song)) {
+          counter.add(name)
+          const key = genreKey(name)
+          const albums = albumIds.get(key)
+          if (albums) albums.add(song.albumId)
+          else albumIds.set(key, new Set([song.albumId]))
         }
-        entry.albumIds.add(song.albumId)
-        entry.songCount++
       }
-      return Array.from(byName.entries()).map(([name, { albumIds, songCount }]) => ({
+      return counter.totals().map(({ key, name, count }) => ({
         name,
-        albumCount: albumIds.size,
-        songCount,
+        albumCount: albumIds.get(key)!.size,
+        songCount: count,
       }))
     },
   },

@@ -58,6 +58,26 @@ describe('MobileQueueView', () => {
     expect(wrapper.findAll('.mdi-volume-high')).toHaveLength(1)
   })
 
+  it('has it on the song heard while the picked one waits to fade in', () => {
+    const playback = usePlaybackStore()
+    playback.fadingOut = { song: playback.queue[0]!, startsIn: 20 }
+    const rows = mountView().findAllComponents(MobileQueueRow)
+    expect(rows.map((row) => row.find('.mdi-volume-high').exists())).toEqual([true, false])
+  })
+
+  it('says it is empty only when it is, whatever repeats', async () => {
+    const wrapper = mountView()
+    const playback = usePlaybackStore()
+    const empty = () => wrapper.findComponent({ name: 'EmptyState' }).exists()
+    expect(empty()).toBe(false)
+    playback.repeatMode = 'all'
+    await wrapper.vm.$nextTick()
+    expect(empty()).toBe(false)
+    playback.setQueue([], -1)
+    await wrapper.vm.$nextTick()
+    expect(empty()).toBe(true)
+  })
+
   describe('reordering', () => {
     /** Reported live 2026-09-05: dragging a row to a new position also
      * started playing it. MobileQueueRow's own `!dragging` guard was meant

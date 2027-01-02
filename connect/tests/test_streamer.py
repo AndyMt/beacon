@@ -34,6 +34,7 @@ from core.streamer import (
     SourceUnavailableError,
     _probe_source,
     failure_reason,
+    http_input_args,
     lossless_encode_args,
     lossy_encode_args,
     resolve_output_format,
@@ -166,6 +167,35 @@ def test_probe_source_returns_none_on_timeout():
     with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
         result = asyncio.run(_probe_source("http://nav/stream"))
     assert result is None
+
+
+@pytest.mark.parametrize("how", ["timeout", "cancelled"])
+async def test_an_abandoned_probe_leaves_no_ffmpeg_running(how, monkeypatch, tmp_path):
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_text("#!/bin/sh\nexec sleep 60\n")
+    ffmpeg.chmod(0o755)
+    monkeypatch.setattr("core.streamer.FFMPEG_BIN", str(ffmpeg))
+    if how == "timeout":
+        monkeypatch.setattr("core.streamer._PROBE_TIMEOUT", 0.01)
+    started = asyncio.get_running_loop().create_future()
+    spawn = asyncio.create_subprocess_exec
+
+    async def spawned(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        started.set_result(proc)
+        return proc
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", spawned)
+    probe = asyncio.create_task(_probe_source("http://nav/stream"))
+    proc = await started
+    try:
+        if how == "cancelled":
+            probe.cancel()
+        await asyncio.wait([probe])
+        assert proc.returncode is not None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
 
 
 # ── probed duration ──────────────────────────────────────────────────────────
@@ -1489,6 +1519,14 @@ def test_stream_tracks_reconnects_to_an_http_source_rather_than_ending_the_encod
     assert captured[captured.index("-reconnect_delay_max") + 1] == "5"
     assert captured.index("-reconnect") < captured.index("-i")
     assert "-reconnect_streamed" not in captured
+
+
+def test_a_media_server_restarting_behind_a_proxy_is_waited_for():
+    args = http_input_args("http://nav/stream", patient=True)
+    assert "502" in args[args.index("-reconnect_on_http_error") + 1].split(",")
+    assert int(args[args.index("-reconnect_delay_max") + 1]) >= 7
+    short = http_input_args("http://nav/stream")
+    assert short[short.index("-reconnect_delay_max") + 1] == "5"
 
 
 def test_stream_tracks_leaves_a_non_http_source_without_them():

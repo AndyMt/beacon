@@ -1,5 +1,6 @@
 """Tests for media/jellyfin_bridge.py and routes/proxy.py's dispatch to it."""
 
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -9,6 +10,8 @@ from core import radio_stations
 from core.session import DEFAULT_SESSION_ID, SessionState
 from core.session import registry as session_registry
 from media import JellyfinClient, SubsonicClient, bridge, jellyfin_bridge
+
+ACCOUNT = ("jellyfin", "http://proxy:9180", "alice")
 
 
 @pytest.fixture
@@ -22,6 +25,7 @@ def jellyfin_session(reset_state) -> SessionState:
     session.media = JellyfinClient(
         "http://proxy:9180", token="tok", user_id="u1", internal_url="http://jf:8096"
     )
+    session.media.account = ACCOUNT
     session.authenticated = True
     session_registry._sessions[DEFAULT_SESSION_ID] = session
     return session
@@ -222,6 +226,14 @@ def test_map_album_carries_the_album_page_extras():
 def test_map_album_splits_a_genre_list_jellyfin_left_as_one_string():
     album = jellyfin_bridge._map_album({"Id": "a1", "Name": "A", "Genres": ["Trance;Dance; Pop"]})
     assert album["genres"] == [{"name": "Trance"}, {"name": "Dance"}, {"name": "Pop"}]
+
+
+def test_map_song_carries_every_genre_in_lists_too():
+    """The Genres page is built from the song list alone: with only the
+    first genre there, the others were missing from it (#138)."""
+    song = jellyfin_bridge._map_song({"Id": "s1", "Genres": ["Electronic", "Trance; Psytrance"]})
+    assert song["genre"] == "Electronic"
+    assert song["genres"] == [{"name": "Electronic"}, {"name": "Trance"}, {"name": "Psytrance"}]
 
 
 def test_map_album_omits_the_extras_it_does_not_have():
@@ -589,8 +601,8 @@ def test_every_song_list_asks_for_the_same_fields(client, jellyfin_session, monk
     ):
         calls.clear()
         assert client.get(url).status_code == 200
-        asked = [call[2].get("Fields") for call in calls if call[2]]
-        assert jellyfin_bridge._SONG_LIST_FIELDS in asked, url
+        asked = [call[2].get("Fields") or "" for call in calls if call[2]]
+        assert any(f.startswith(jellyfin_bridge._SONG_LIST_FIELDS) for f in asked), url
 
 
 def test_get_artists_buckets_by_first_letter(client, jellyfin_session, monkeypatch):
@@ -1086,7 +1098,7 @@ def test_delete_playlist_hits_items_endpoint(client, jellyfin_session, monkeypat
 
 
 def test_get_internet_radio_stations_maps_stored_list(client, jellyfin_session):
-    radio_stations.create("KEXP", "https://stream.kexp.org", "https://kexp.org")
+    radio_stations.create(ACCOUNT, "KEXP", "https://stream.kexp.org", "https://kexp.org")
     r = client.get("/rest/getInternetRadioStations.view")
     assert r.status_code == 200
     stations = r.json()["subsonic-response"]["internetRadioStations"]["internetRadioStation"]
@@ -1103,21 +1115,21 @@ def test_create_internet_radio_station_persists(client, jellyfin_session):
     )
     assert r.status_code == 200
     assert r.json()["subsonic-response"]["status"] == "ok"
-    stored = radio_stations.list_stations()
+    stored = radio_stations.list_stations(ACCOUNT)
     assert len(stored) == 1
     assert stored[0]["name"] == "KEXP"
     assert stored[0]["homePageUrl"] == "https://kexp.org"
 
 
 def test_update_internet_radio_station(client, jellyfin_session):
-    station = radio_stations.create("Old", "https://old.example")
+    station = radio_stations.create(ACCOUNT, "Old", "https://old.example")
     r = client.get(
         f"/rest/updateInternetRadioStation.view?id={station['id']}"
         "&name=New&streamUrl=https://new.example&homepageUrl=https://new.example/home"
     )
     assert r.status_code == 200
     assert r.json()["subsonic-response"]["status"] == "ok"
-    stored = radio_stations.list_stations()
+    stored = radio_stations.list_stations(ACCOUNT)
     assert stored[0]["name"] == "New"
     assert stored[0]["streamUrl"] == "https://new.example"
 
@@ -1131,11 +1143,11 @@ def test_update_unknown_radio_station_fails_cleanly(client, jellyfin_session):
 
 
 def test_delete_internet_radio_station(client, jellyfin_session):
-    station = radio_stations.create("Gone Soon", "https://gone.example")
+    station = radio_stations.create(ACCOUNT, "Gone Soon", "https://gone.example")
     r = client.get(f"/rest/deleteInternetRadioStation.view?id={station['id']}")
     assert r.status_code == 200
     assert r.json()["subsonic-response"]["status"] == "ok"
-    assert radio_stations.list_stations() == []
+    assert radio_stations.list_stations(ACCOUNT) == []
 
 
 def test_delete_unknown_radio_station_fails_cleanly(client, jellyfin_session):
@@ -1773,7 +1785,6 @@ def test_map_song_detail_omits_what_the_server_did_not_report():
         "played",
         "sortName",
         "musicBrainzId",
-        "genres",
         "artists",
         "albumArtists",
         "displayArtist",
@@ -2291,3 +2302,66 @@ def test_the_musicbrainz_ids_are_the_recordings_and_the_artists():
     artist = jellyfin_bridge._map_artist({"Id": "a", "ProviderIds": {"MusicBrainzArtist": "art-1"}})
     assert artist["musicBrainzId"] == "art-1"
     assert "ProviderIds" in jellyfin_bridge._SONG_LIST_FIELDS.split(",")
+
+
+# ── Fields of album queries, scans and kept listings ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "getAlbumList2.view?type=newest",
+        "getArtist.view?id=artist-1",
+        "getStarred2.view",
+        "getStarred2.view?musicFolderId=lib1",
+        "search3.view?query=x",
+        "search3.view?query=x&musicFolderId=lib1",
+    ],
+)
+def test_every_album_query_asks_for_what_an_album_needs(
+    client, jellyfin_session, monkeypatch, path
+):
+    # Jellyfin leaves these out unless asked, and an album without ChildCount
+    # read "0 songs".
+    fake, calls = _library_client({})
+    monkeypatch.setattr(jellyfin_bridge, "_get_client", lambda: fake)
+
+    client.get(f"/rest/{path}")
+
+    asked = [p["Fields"] for _, p in calls if "MusicAlbum" in p.get("IncludeItemTypes", "")]
+    assert asked
+    for fields in asked:
+        assert {"Genres", "DateCreated", "ChildCount", "SortName"} <= set(fields.split(","))
+
+
+def _music_library(status: str) -> dict:
+    return {
+        "/Library/VirtualFolders": [
+            {"CollectionType": "music", "ItemId": "lib-music", "RefreshStatus": status}
+        ]
+    }
+
+
+def test_a_queued_scan_counts_as_running(client, jellyfin_session, monkeypatch):
+    fake_client, _calls = _fake_jf_client(_music_library("Queued"))
+    monkeypatch.setattr(jellyfin_bridge, "_get_client", lambda: fake_client)
+
+    status = client.get("/rest/getScanStatus.view").json()["subsonic-response"]["scanStatus"]
+    assert status == {"scanning": True}
+
+
+@pytest.mark.parametrize(
+    "endpoint, status, kept",
+    [("startScan", "Idle", False), ("getScanStatus", "Active", True)]
+    + [("getScanStatus", "Idle", False)],
+)
+def test_a_scan_drops_the_kept_listings(
+    client, jellyfin_session, monkeypatch, endpoint, status, kept
+):
+    fake_client, _calls = _fake_jf_client(_music_library(status))
+    monkeypatch.setattr(jellyfin_bridge, "_get_client", lambda: fake_client)
+    monkeypatch.setitem(bridge._prefixes, ("listing",), (time.monotonic(), ["old"], True))
+
+    client.get(f"/rest/{endpoint}.view")
+
+    assert (("listing",) in bridge._prefixes) is kept

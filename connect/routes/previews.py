@@ -9,8 +9,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from core import previews
 from core.auth import require_token
+from core.session import require_authenticated_session
 
-router = APIRouter(prefix="/previews", dependencies=[Depends(require_token)])
+router = APIRouter(
+    prefix="/previews",
+    dependencies=[Depends(require_token), Depends(require_authenticated_session)],
+)
 
 
 @router.get("/song")
@@ -31,8 +35,9 @@ async def artist(
     name: str = Query(min_length=1),
     limit: int = Query(default=6, ge=1, le=50),
     country: str = "",
+    title: list[str] = Query(default=[], max_length=100),
 ) -> dict:
     try:
-        return {"tracks": await previews.artist_top(name.strip(), limit, country)}
+        return {"tracks": await previews.artist_top(name.strip(), limit, country, title)}
     except previews.Unavailable as e:
         raise HTTPException(status_code=502, detail=str(e)) from e

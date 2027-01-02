@@ -161,6 +161,29 @@ export function fetchLyrics(songId) {
   return request(`/remote/lyrics?${params}`);
 }
 
+export function fetchRediscover() {
+  return request('/remote/home/rediscover');
+}
+
+/** The moods and themes Home has mixes for; empty without AudioMuse-AI. */
+export function fetchSonicHome() {
+  return request('/remote/home/sonic');
+}
+
+export function fetchSoundsLikeYou() {
+  return request('/remote/home/sounds-like-you');
+}
+
+export function fetchSongInfo(songId) {
+  const params = new URLSearchParams({ song: songId, locale });
+  return request(`/remote/song-info?${params}`);
+}
+
+export function fetchSongArtists(songId) {
+  const params = new URLSearchParams({ song: songId });
+  return request(`/remote/song-artists?${params}`);
+}
+
 export function fetchLibraryFolders() {
   return request('/remote/library-folders');
 }
@@ -193,6 +216,12 @@ export function fetchPlaylists() {
   return request('/remote/playlists');
 }
 
+/** The playlists a song can go into, as the app's own menu lists them. */
+export function fetchPlaylistChoices(songId) {
+  const params = new URLSearchParams({ song: songId });
+  return request(`/remote/playlist-choices?${params}`);
+}
+
 export function fetchPlaylist(id) {
   return request(`/remote/playlists/${encodeURIComponent(id)}`);
 }
@@ -210,13 +239,9 @@ export function fetchDeviceVolume(deviceType, name) {
   return request(`/remote/device-volume?${params}`);
 }
 
-/** Peak data for the Now Playing seek bar. `sessionId` comes along in the
- * snapshot (see stores/remoteControl.ts) because the peaks are read off the
- * media server this session is signed in to - the password header alone
- * says who is asking, not whose library to ask about. */
-export function fetchWaveform(songId, sessionId) {
+/** Peak data for the Now Playing seek bar. */
+export function fetchWaveform(songId) {
   const params = new URLSearchParams({ id: songId });
-  if (sessionId) params.set('session', sessionId);
   return request(`/remote/waveform?${params}`);
 }
 

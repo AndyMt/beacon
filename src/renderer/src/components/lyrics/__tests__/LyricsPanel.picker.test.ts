@@ -78,6 +78,19 @@ describe('LyricsPanel match picker', () => {
     expect(lyrics.candidatesSongId).toBe('a')
   })
 
+  it.each([true, false])('searches again when left open over a song change', async (mobile) => {
+    const wrapper = mountPanel(mobile)
+    await wrapper.get('.lyrics-panel__pick-btn').trigger('click')
+    const lyrics = useLyricsStore()
+    vi.mocked(lyrics.loadCandidates).mockClear()
+    usePlaybackStore().setQueue([makeSong('b')], 0)
+    lyrics.songId = 'b'
+    await wrapper.vm.$nextTick()
+    expect(lyrics.loadCandidates).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: 'b' }),
+    )
+  })
+
   it('opens the sheet already loading its candidates', async () => {
     // v-bottom-sheet emits update:model-value only for changes it makes
     // itself, so opening from out here has to kick the search off by hand
@@ -87,5 +100,22 @@ describe('LyricsPanel match picker', () => {
     await wrapper.get('.lyrics-panel__pick-btn').trigger('click')
 
     expect(useLyricsStore().loadCandidates).toHaveBeenCalled()
+  })
+
+  it('keeps the tools in sight while they are in use or all there is', async () => {
+    // Otherwise they only show under the pointer, which leaves the panel for
+    // the open menu.
+    const wrapper = mountPanel(false)
+    const shown = () => wrapper.classes('lyrics-panel--tools-shown')
+    expect(shown()).toBe(false)
+
+    wrapper.vm.desktopPickerOpen = true
+    await wrapper.vm.$nextTick()
+    expect(shown()).toBe(true)
+
+    wrapper.vm.desktopPickerOpen = false
+    useLyricsStore().lines = []
+    await wrapper.vm.$nextTick()
+    expect(shown()).toBe(true)
   })
 })

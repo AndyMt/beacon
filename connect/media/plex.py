@@ -15,15 +15,17 @@ the likeliest place for the docs and the actual payload to disagree.
 """
 
 import logging
+from typing import NamedTuple
 from urllib.parse import quote
 
 import httpx
 
+from core import redirects
 from core.client_id import PLEX, stable_id
 
 from . import http_client
 from .base import Track, routes_by_id, split_artwork_id
-from .login_errors import login_failed
+from .login_errors import json_answer, login_failed
 
 logger = logging.getLogger("connect.plex")
 
@@ -177,20 +179,36 @@ def list_resources(account_token: str) -> list[dict]:
                 "machine_identifier": device.get("clientIdentifier", ""),
                 "url": _connection_url(connection),
                 "token": device.get("accessToken", ""),
+                "owned": bool(device.get("owned")),
             }
         )
     return servers
 
 
-def account_username_for_server_token(account_token: str, server_token: str) -> str:
-    """The account's name, but only if `server_token` is really one of the
-    server tokens plex.tv hands this account - "" otherwise. A client could
-    send any account token alongside its server token; this is what stops a
-    name from being borrowed that way (see routes/devices.py's
+def track_artist(item: dict) -> str:
+    """Who performs a track. grandparentTitle is the album artist, "Various
+    Artists" on a compilation; originalTitle is only there where the track's
+    own artist differs."""
+    return item.get("originalTitle") or item.get("grandparentTitle") or "Unknown"
+
+
+class PlexLogin(NamedTuple):
+    username: str
+    machine_identifier: str
+    owned: bool
+
+
+def login_behind_server_token(account_token: str, server_token: str) -> PlexLogin | None:
+    """Whose login a server token is and for which server, in plex.tv's own
+    words: None unless it is really one of the tokens plex.tv hands this
+    account. A client could send any account token along, and a server could
+    call itself by another one's id (see routes/devices.py's
     _resolve_plex_name())."""
-    if not any(server["token"] == server_token for server in list_resources(account_token)):
-        return ""
-    return get_account_username(account_token)
+    for server in list_resources(account_token):
+        if server["token"] and server["token"] == server_token:
+            name = get_account_username(account_token)
+            return PlexLogin(name, server["machine_identifier"], server["owned"])
+    return None
 
 
 class PlexClient:
@@ -238,7 +256,7 @@ class PlexClient:
         return Track(
             id=str(item["ratingKey"]),
             title=item.get("title", "Unknown"),
-            artist=item.get("grandparentTitle", "Unknown"),
+            artist=track_artist(item),
             duration=int((item.get("duration") or 0) / 1000),
             # Tracks rarely carry their own art — the album's usually does.
             cover_art_id=str(item.get("parentRatingKey") or item["ratingKey"]),
@@ -294,7 +312,7 @@ class PlexClient:
             Track(
                 id=str(item["ratingKey"]),
                 title=item.get("title", "Unknown"),
-                artist=item.get("grandparentTitle", "Unknown"),
+                artist=track_artist(item),
                 duration=int((item.get("duration") or 0) / 1000),
                 cover_art_id=str(item.get("parentRatingKey") or item["ratingKey"]),
                 album=item.get("parentTitle", ""),
@@ -366,6 +384,8 @@ class PlexClient:
                 timeout=10,
             )
             response.raise_for_status()
+            if response.history and "MediaContainer" in json_answer(response):
+                redirects.remember(response)
             return True
         except Exception as e:
             logger.warning(f"[ping] {self.internal_url}/library/sections failed: {e}")

@@ -397,6 +397,32 @@ describe('NowPlayingView', () => {
       expect(vm.castFeed).toBe('waveform')
     })
 
+    it('keeps the lyrics on screen when Milkdrop comes on and goes off again', async () => {
+      withAnalyser(false)
+      vi.stubGlobal(
+        'EventSource',
+        class {
+          close(): void {}
+        },
+      )
+      onTestFinished(() => {
+        vi.unstubAllGlobals()
+        localStorage.removeItem('beacon.nowPlayingMilkdrop')
+      })
+      const { wrapper } = await mountWithSongFor()
+      useConnectStore().status = statusWithTargets([{ name: 'Living Room', type: 'sonos' }])
+      useLyricsStore().$patch({ songId: 'a', synced: true, loading: false })
+      const vm = wrapper.vm as unknown as { toggleMilkdrop(): void; showLyrics: boolean }
+      vm.showLyrics = true
+
+      vm.toggleMilkdrop()
+      await wrapper.vm.$nextTick()
+      expect(vm.showLyrics).toBe(false)
+
+      vm.toggleMilkdrop()
+      expect(vm.showLyrics).toBe(true)
+    })
+
     it('offers no Milkdrop on a phone, cast or not', async () => {
       const { wrapper } = await mountView({ compact: true })
       usePlaybackStore().setQueue([makeSong('a')], 0)
@@ -1188,8 +1214,41 @@ describe('NowPlayingView artist background', () => {
     usePlaybackStore().setQueue([makeSong('a', { artist: 'Artist A' })], 0)
     await flushPromises()
 
-    expect(getArtistArt).toHaveBeenCalledWith('Artist A')
+    expect(getArtistArt).toHaveBeenCalledWith('Artist A', undefined)
     expect(backgroundOf(wrapper)).toBe('https://assets.fanart.tv/bg.jpg')
+  })
+
+  it('tells a logo still being looked up from none, and knows the next one ahead', async () => {
+    const art = (logo: string | null) => ({ banner: null, background: null, backgrounds: [], logo })
+    let answer: (found: ReturnType<typeof art>) => void = () => {}
+    vi.mocked(getArtistArt).mockImplementation((artist) =>
+      artist === 'Artist A'
+        ? new Promise((resolve) => (answer = resolve))
+        : Promise.resolve(art(artist === 'Artist B' ? 'b.png' : null)),
+    )
+    const { wrapper } = await mountView()
+    const view = wrapper.vm as unknown as {
+      milkdropLogo: string | null | undefined
+      milkdropNextLogo: string | null
+    }
+    const playback = usePlaybackStore()
+    playback.setQueue(
+      ['A', 'B', 'C'].map((name) => makeSong(name, { artist: `Artist ${name}` })),
+      0,
+    )
+    await flushPromises()
+    expect(view.milkdropLogo).toBeUndefined()
+    expect(view.milkdropNextLogo).toBe('b.png')
+    answer(art('a.png'))
+    await flushPromises()
+    expect(view.milkdropLogo).toBe('a.png')
+
+    playback.currentIndex = 1
+    await wrapper.vm.$nextTick()
+    expect(view.milkdropLogo).toBe('b.png')
+    playback.currentIndex = 2
+    await flushPromises()
+    expect(view.milkdropLogo).toBeNull()
   })
 
   it('tells the room lights which picture is in the foreground', async () => {
@@ -1421,7 +1480,7 @@ describe('NowPlayingView artist background', () => {
     usePlaybackStore().setQueue([makeSong('b', { artist: 'Artist A' })], 0)
     await flushPromises()
 
-    expect(getArtistArt).toHaveBeenCalledWith('Artist A')
+    expect(getArtistArt).toHaveBeenCalledWith('Artist A', undefined)
     expect(backgroundOf(wrapper)).toBe('https://assets.fanart.tv/bg.jpg')
   })
 
@@ -1585,6 +1644,15 @@ describe('NowPlayingView next up', () => {
     expect(panelKeys(wrapper)).toEqual(['b'])
   })
 
+  it('does not announce the change out of the last time the song played', async () => {
+    const { wrapper, playback } = await mountWithQueue([first(), second()])
+    playback.duration = 100
+    playback.mixTransitions = [transition({ start: 22, change: 24, passed: true })]
+    playback.localPosition = 29
+    await flushPromises()
+    expect(panelKeys(wrapper)).toEqual(['a'])
+  })
+
   it("goes by the end again when the mix's transition is another song's", async () => {
     const { wrapper, playback } = await mountWithQueue([first(), second()])
     playback.duration = 100
@@ -1664,19 +1732,19 @@ describe('NowPlayingView next up', () => {
 
     expect(panelKeys(wrapper)).toEqual(['a'])
     // The preload still runs there - that is the part that matters on a phone.
-    expect(getArtistArt).toHaveBeenCalledWith('Artist B')
+    expect(getArtistArt).toHaveBeenCalledWith('Artist B', undefined)
   })
 
   it("preloads the next track's Fanart.tv background", async () => {
     await mountWithQueue([first(), second()])
 
-    expect(getArtistArt).toHaveBeenCalledWith('Artist B')
+    expect(getArtistArt).toHaveBeenCalledWith('Artist B', undefined)
     expect(preloadImage).toHaveBeenCalledWith('https://assets.fanart.tv/Artist B.jpg')
   })
 
   it('uses the preloaded answer on the change instead of looking it up again', async () => {
     const { wrapper, playback } = await mountWithQueue([first(), second()])
-    expect(getArtistArt).toHaveBeenCalledWith('Artist B')
+    expect(getArtistArt).toHaveBeenCalledWith('Artist B', undefined)
     vi.mocked(getArtistArt).mockClear()
 
     // The change to the next track: its artist was already preloaded, so

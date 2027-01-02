@@ -1,3 +1,4 @@
+import { availableParallelism } from 'os';
 import { resolve } from 'path';
 import { defineConfig } from 'vitest/config';
 import vue from '@vitejs/plugin-vue';
@@ -13,6 +14,25 @@ import { playwright } from '@vitest/browser-playwright';
 // slower (a real browser launches per run) and few in number, so they're
 // kept out of the default `pnpm test:unit` loop — see package.json's
 // `test:layout`.
+const ALL = 'src/renderer/src/**/__tests__/**/*.browser.test.ts';
+// Every test that draws with WebGL.
+const WEBGL = [
+    'captions',
+    'fractalZoomSeams',
+    'lyricLayer',
+    'lyricPicture',
+    'parking',
+    'shaderCompile',
+    'textures',
+].map((name) => `src/renderer/src/services/milkdrop/__tests__/${name}.browser.test.ts`);
+
+const browser = () => ({
+    enabled: true,
+    provider: playwright(),
+    headless: true,
+    instances: [{ browser: 'chromium' as const }],
+});
+
 export default defineConfig({
     resolve: {
         alias: {
@@ -21,12 +41,34 @@ export default defineConfig({
     },
     plugins: [vue(), milkdropPresets()],
     test: {
-        include: ['src/renderer/src/**/__tests__/**/*.browser.test.ts'],
-        browser: {
-            enabled: true,
-            provider: playwright(),
-            headless: true,
-            instances: [{ browser: 'chromium' }],
-        },
+        // All pages of a browser share one graphics process, and WebGL is
+        // drawn there on the CPU: beside those tests, any other page went up
+        // to five seconds without a frame, and with it every animation. So
+        // they run once the others are done, one after the other.
+        projects: [
+            {
+                extends: true,
+                test: {
+                    name: 'pages',
+                    include: [ALL],
+                    exclude: WEBGL,
+                    browser: browser(),
+                    // A browser on every core of a 16-core machine slowed
+                    // them all down.
+                    maxWorkers: Math.min(6, Math.max(1, availableParallelism() - 1)),
+                    sequence: { groupOrder: 0 },
+                },
+            },
+            {
+                extends: true,
+                test: {
+                    name: 'webgl',
+                    include: WEBGL,
+                    browser: browser(),
+                    maxWorkers: 1,
+                    sequence: { groupOrder: 1 },
+                },
+            },
+        ],
     },
 });

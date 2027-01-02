@@ -1,6 +1,7 @@
 import type { MilkdropPreset } from 'butterchurn'
 import BUILTIN_INDEX from '@/assets/milkdrop/index.json'
 import type { OrbitTarget } from '@/services/milkdrop/orbits'
+import type { LyricsAs } from '@/services/milkdrop/lyricPicture'
 import type { MilkdropCaption } from '@/services/milkdrop/captions'
 
 /** A preset file as it sits in assets/milkdrop/presets/: Butterchurn's
@@ -17,6 +18,8 @@ export interface MilkdropPresetFile {
   captions?: MilkdropCaption[]
   /** Whether it reports how far it has zoomed in - see captions.ts. */
   reportsZoom?: boolean
+  /** What it does with the lyrics, if not only read their picture. */
+  lyricsAs?: LyricsAs
 }
 
 /** One preset to pick from: one Beacon ships (`builtin:<slug>`) or one the
@@ -27,6 +30,8 @@ export interface MilkdropPresetEntry {
   custom: boolean
   /** Whether it is hard on the graphics card - see index.json. */
   demanding: boolean
+  /** Whether it is made for the lyrics, and best seen with them. */
+  lyrics?: boolean
 }
 
 const BUILTIN_PREFIX = 'builtin:'
@@ -52,18 +57,23 @@ function builtinFile(slug: string): (() => Promise<MilkdropPresetFile>) | undefi
 // at full depth. On a weaker card that is the difference between smooth
 // and a lowered resolution.
 export const BUILTIN_PRESETS: readonly MilkdropPresetEntry[] = (
-  BUILTIN_INDEX as { slug: string; name: string; demanding?: boolean }[]
-).map(({ slug, name, demanding }) => ({
+  BUILTIN_INDEX as { slug: string; name: string; demanding?: boolean; lyrics?: boolean }[]
+).map(({ slug, name, demanding, lyrics }) => ({
   key: BUILTIN_PREFIX + slug,
   name,
   custom: false,
   demanding: demanding === true,
+  lyrics: lyrics === true,
 }))
 
 /** Whether `key` is a built-in preset marked demanding; an uploaded one is
  * not known without measuring it. */
 export function isDemandingPreset(key: string): boolean {
   return BUILTIN_PRESETS.some((entry) => entry.key === key && entry.demanding)
+}
+
+export function isMadeForLyrics(key: string): boolean {
+  return BUILTIN_PRESETS.some((entry) => entry.key === key && entry.lyrics)
 }
 
 export function customPresetKey(id: string): string {

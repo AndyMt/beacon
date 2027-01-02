@@ -12,7 +12,7 @@
     :draggable="reorderable"
     @click="selectionMode && $emit('toggle-select', song, index, $event)"
     @dblclick="$emit('play', song, index)"
-    @contextmenu.prevent="openMenu($event)"
+    @contextmenu.prevent="openRowMenu($event)"
     @mouseenter="isHovered = true"
     @mouseleave="isHovered = false"
     @dragstart="onDragStart"
@@ -72,6 +72,7 @@
         <artist-credit
           :credit="song.artist"
           :artist-id="song.artistId"
+          :credits="song.credits"
           class="song-artist-link text-body-small text-medium-emphasis"
         />
       </div>
@@ -156,7 +157,7 @@
           size="small"
           :title="$t('common.moreActions')"
           :aria-label="$t('common.moreActions')"
-          @click.stop="openMenu($event)"
+          @click.stop="openRowMenu($event)"
         />
       </div>
 
@@ -174,7 +175,7 @@
     <!-- The shared tile/row menu — see TileContextMenu.vue for the
      - positioning, the one-open-at-a-time rule and the scroll lock all of
      - them share. Everything below is this row's own actions. -->
-    <tile-context-menu ref="menu">
+    <tile-context-menu v-if="menuMounted" ref="menu">
       <!-- Only when this row is itself part of a multi-selection (not
          - just "some selection exists elsewhere") — matches
          - SongTable.vue's selectedOrSingle(), the same condition under
@@ -211,6 +212,7 @@
         <template #prepend><v-icon icon="mdi-skip-next-outline" size="small" /></template>
         <v-list-item-title>{{ $t('library.playNext') }}</v-list-item-title>
       </v-list-item>
+      <mix-in-submenu @mix-in="$emit('mix-in', song, index, $event)" />
       <v-list-item @click="$emit('add-to-queue', song, index)">
         <template #prepend><v-icon icon="mdi-playlist-plus" size="small" /></template>
         <v-list-item-title>{{ $t('common.addToQueue') }}</v-list-item-title>
@@ -274,7 +276,11 @@
         <template #prepend><v-icon icon="mdi-album" size="small" /></template>
         <v-list-item-title>{{ $t('library.goToAlbum') }}</v-list-item-title>
       </v-list-item>
-      <go-to-artist-items :credit="song.artist" :artist-id="song.artistId" />
+      <go-to-artist-items
+        :credit="song.artist"
+        :artist-id="song.artistId"
+        :credits="song.credits"
+      />
 
       <!-- Last, and in a section of their own: these two are the only
          - entries that open a dialog rather than acting on the queue or
@@ -307,7 +313,9 @@ import GoToArtistItems from './GoToArtistItems.vue'
 import TileContextMenu from './TileContextMenu.vue'
 import ContextMenuSection from './ContextMenuSection.vue'
 import AddToPlaylistSubmenu from './AddToPlaylistSubmenu.vue'
+import MixInSubmenu from './MixInSubmenu.vue'
 import RatingItem from './RatingItem.vue'
+import { lazyMenuMixin } from './lazyMenu'
 import { useLinkedServersStore } from '@/stores/linkedServers'
 import { serverOf } from '@/services/serverIds'
 import { useLibraryStore } from '@/stores/library'
@@ -331,8 +339,10 @@ export default {
     TileContextMenu,
     ContextMenuSection,
     AddToPlaylistSubmenu,
+    MixInSubmenu,
     RatingItem,
   },
+  mixins: [lazyMenuMixin],
   props: {
     song: {
       type: Object,
@@ -426,6 +436,7 @@ export default {
   emits: [
     'play',
     'play-next',
+    'mix-in',
     'song-radio',
     'toggle-star',
     'set-rating',
@@ -554,8 +565,11 @@ export default {
       event.preventDefault()
       this.$emit('dragover', { index: this.index, event })
     },
-    onDragLeave() {
+    onDragLeave(event: DragEvent) {
       if (!this.reorderable) return
+      // Also fired on the way from one cell to the next.
+      const row = event.currentTarget as HTMLElement
+      if (event.relatedTarget instanceof Node && row.contains(event.relatedTarget)) return
       this.$emit('dragleave', this.index)
     },
     onDrop(event: DragEvent) {
@@ -571,8 +585,8 @@ export default {
       if (this.selectionMode) this.$emit('toggle-select', this.song, this.index)
       else this.$emit('play', this.song, this.index)
     },
-    openMenu(event: MouseEvent) {
-      ;(this.$refs.menu as { open: (event: MouseEvent) => void } | undefined)?.open(event)
+    openRowMenu(event: MouseEvent) {
+      void this.openMenu(event)
       void this.audiomuse.ensure()
       // Fetched eagerly (not on-demand when the submenu opens) so the
       // playlist list is already there by the time it's hovered — playlist
@@ -598,6 +612,11 @@ export default {
    * the title/artist text underneath it, like any other double-click on
    * plain text would. */
   user-select: none;
+  /* Rows off screen are not drawn. With 400 of them, moving the drop marker
+   * took 40ms a frame, and the marker ran seconds behind the pointer. The
+   * size is the content's, without the padding. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 40px;
 }
 
 .song-row:hover {

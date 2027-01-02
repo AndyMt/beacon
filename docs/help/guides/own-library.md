@@ -85,20 +85,26 @@ stay as they are.
 
 ### What Beacon writes into your music
 
-Scanning only reads. Beacon changes the music folder in exactly four cases,
+Scanning only reads. Beacon changes the music folder in exactly five cases,
 each started by hand, never by itself:
 
 - **Measuring** writes ReplayGain and BPM into a file's tags. The sound is
   not touched.
+- **Editing tags** writes what you confirmed into a file's tags, and the cover
+  if you chose one, also over the album folder's cover image. The sound is not
+  touched here either.
 - **Resolving duplicates** moves the copies you did not keep into a
   `.beacon-duplicates` folder.
 - **Deleting songs** moves them into a `.beacon-deleted` folder.
 - **Add to library** on an added server's music writes the songs into a
   library.
+- **Importing** copies an album from the import folder into a library, and then
+  removes it from the import folder.
 
-Moved files stay there for 30 days and can be restored until then. Mount the
+Moved files stay there for 30 days. Deleted songs can be restored in Beacon
+until then, duplicates by moving them back by hand. Mount the
 music read-only (`/srv/music:/music:ro`) and Beacon plays everything just the
-same; measuring, deleting, resolving duplicates and adding to it are then
+same; measuring, editing tags, deleting, resolving duplicates, importing and adding to it are then
 refused for it.
 
 ## The first account
@@ -241,9 +247,15 @@ address stop it answering there for a few minutes, as for other apps.
 ## Tools
 
 Administrators get a **Tools** page in the browser. It is not in the phone app
-or the desktop app.
+or the desktop app. Common questions are answered in
+[Measuring, duplicates and deleted songs](../faq/tools.md).
 
-### Measuring
+What takes longer goes on when you leave its page. An icon at the right end of
+the top bar shows that something is under way; click it for how far each job
+is, what it waits for, and to pause or stop it where that is possible. If
+something could not be done, it says so there until you have looked.
+
+### Loudness & tempo
 
 Measures loudness (ReplayGain, track and album) and tempo (BPM) and writes
 them into the tags, so every app and player sees them. By default only songs
@@ -259,18 +271,26 @@ Writing is careful:
 
 Measuring can be paused, resumed and stopped; it works album by album.
 
+### Tags
+
+Lists every change made to tags in Beacon, with old and new values, and every
+renaming of files, and takes it back for 30 days. See "Editing tags" and
+"Renaming files" below.
+
 ### Duplicates
 
 Finds the same song more than once: the same file, the same recording, or the
 same artist and title with the same audio, a radio edit or a longer intro
-included. Live versions, remixes and other takes stay apart. Search all
-libraries together, some of them, or each library on its own.
+included. Live versions, remixes and other takes stay apart. With several
+libraries, each is searched on its own; turn off "Keep libraries apart" under
+Settings > Library to compare across them.
 
 For each group you pick the copy to keep. Everyone's favourites, ratings,
 playlists and plays go to it, and the other copies move into
 `.beacon-duplicates`. If some accounts cannot see the copy you keep, the page
 says whose history it would cost, and "Accept all suggestions" leaves those
-groups for you to decide.
+groups for you to decide. "Keep both" leaves a group as it is, and it does not
+come back.
 
 ### Missing files
 
@@ -280,13 +300,212 @@ that was only not mounted). The list shows what hangs on each one. You can
 hand a missing song's history to a new file, with a suggestion which one, or
 remove it for good. Nothing is removed by itself.
 
-### Deleted songs
+### Trash
 
 Songs and albums can be deleted from the song and album menus. They move into
 `.beacon-deleted` in their library, can be restored for 30 days, and are then
 deleted for good. Lyrics, covers, cue sheets and rip logs beside a song go
 with it, and its folder goes too once nothing else is left. Anything else
 stays where it is, music Beacon does not play (DSD's `.dff`, say) included.
+
+## Editing tags
+
+Administrators can change what is in the files, in the browser:
+
+- **One song:** open its info dialog and press the pencil. The rows can then be
+  edited where they are, and a changed one shows its old value below.
+- **A whole collection:** Tools > Tags & files leads you through it in five
+  steps, from recognizing songs to renaming files. Each says what was put right,
+  what was fine and what needs you. You can skip a step or put all of them away.
+- **What needs it:** below the steps are the albums that lack something: a year,
+  a cover, a genre, a track number, a title.
+  Pick what to look for above the covers and click an album to edit it. The
+  search there finds every album, complete ones too. What a search found
+  nothing for is under "Nothing more to find". "Sounds different" leads to
+  songs that are not what their tags say, once Beacon has checked them by sound.
+- **An album:** choose "Edit tags" in the album's menu or on its page. Beacon
+  asks MusicBrainz right away and lists the editions that fit, with their
+  covers; one that surely fits is opened at once. Pick another, change the
+  search words or paste the link of a release. Beside it you see what changes.
+- **Check the songs:** a file that may be another song is marked, with the
+  reason, and can be given the right one. MusicBrainz' values replace the ones
+  in the file, genres included; click a field to keep what is there. What
+  MusicBrainz does not know stays.
+- **Many albums at once:** under Tools > Tags & files, pick what is missing or
+  "All albums", or tick some, then have them looked up at MusicBrainz. That
+  goes on when you leave the page; for thousands of albums it takes hours. In the results, all
+  clear matches are taken over with one button. By default only missing values
+  and covers are filled in; "Match everything" replaces existing ones too.
+  Albums that need a look are only written if you tick them, and a click opens
+  one, with the cover it would get. "Loose songs" are filed together without
+  being from one album, and are looked for one by one. The results also have a button that undoes everything written. It is
+  there until you discard them or start another search; after that, each album
+  can still be undone in the history.
+- **By hand:** "Edit by hand" on the same page. Album fields are filled in once
+  for all songs; one that differs between songs is only written if you change
+  it.
+- **Preferred editions:** under Settings > Tags & files you can name countries and
+  types that come first in that list, and types you do not want. This decides
+  between editions that fit equally well; how well one fits does not change, and
+  unwanted ones only move down. Many CDs and most downloads are filed under
+  Europe or Worldwide rather than one country, so add those too. "Best-of" is
+  a compilation of a single artist, to be ranked apart from samplers.
+- **The cover** comes from the Cover Art Archive, or from Deezer or the iTunes
+  Store if it has none. Those two are searched by artist and title, so look at
+  the picture: it may be another edition's.
+
+Before anything is written you see old and new values, and Beacon asks if the
+change would split an album or join it with another one. Good to know:
+
+- All files of a change are prepared and checked first. If one cannot be
+  written, none is.
+- Every file is written anew, so a backup or a snapshot stores it again in full.
+- A file changed by another program in the meantime is not written; let Beacon
+  read the files again.
+- A hardlinked file is only written if you allow it. Its second name, in a
+  download client's folder for example, keeps the old version, so both take up
+  space from then on.
+- WMA and M4A hold less than other formats: WMA has room for only one genre, for
+  example. Beacon says so before saving, and stores as much of MusicBrainz'
+  values as fits.
+- A few files are refused rather than damaged: FLAC inside Ogg (`.oga`),
+  fragmented MP4, and files with rare tags that would get lost. The message
+  says which and why.
+- MP3 tags are written as ID3v2.4, whatever version they had.
+- Favourites, ratings, plays and playlists stay with their songs. When two
+  albums become one, what was marked on the albums themselves goes to that one.
+  An undo within 30 days gives each of them back what it had before.
+- **Undo** is under Tools > Tags & files, for 30 days. It puts back only what still is
+  as Beacon wrote it, and says what it left alone. An undo can be undone too.
+
+## Renaming files
+
+Beacon can name the files after their tags, below the library's folder. How is
+up to you: under Settings > Tags & files there are three ways to choose from,
+shown with your own songs. They count for all libraries, unless you switch on
+"A path for each library". "A path of your own" lets you write it yourself.
+A few examples:
+
+| Path                                                  | Result                                    |
+| ----------------------------------------------------- | ----------------------------------------- |
+| `{artist}/{album}/{track} - {title}`                  | `Artist/Album/03 - Title.flac`            |
+| `{mainartist\|artist}/{album}[ ({year})]/{title}`     | `Main Artist/Album (2001)/Title.flac`     |
+| `{albumartist}/{album}/[Disc {disc}/]{track} {title}` | `Album Artist/Album/Disc 1/03 Title.flac` |
+
+- `/` starts a new folder.
+- `{mainartist}` is the first artist of an album by several: "David Guetta,
+  Alok & Stick Figure" goes into the folder `David Guetta`. A name like "Simon &
+  Garfunkel" stays whole, and so does one where the tags do not say who the
+  first artist is. `{albumartist}` is always the whole credit. The tags stay as
+  they are.
+- A part in `[ ]` is left out when a value in it is missing.
+- With `|` between them, the first value that a song has is taken.
+- For brackets in the name itself, write `\[` and `\]`.
+
+A new path only counts for downloads from linked servers at first. Files already
+there move when you say so: "Rename files" in an album's menu or where its tags are edited,
+or for a whole library with the last step under Tools > Tags & files. Before anything moves you see
+the folders as they are now beside how they will be, with what differs in colour.
+For a large library those are a few folders as examples, with the full list one
+click away.
+Good to know:
+
+- Nothing is overwritten. If another file has the name already, the song gets a
+  number behind its own, such as `_1`. A song without a value the path needs
+  stays where it is, and so does a file Beacon may not move. The others move all
+  the same.
+- Of the same song twice, the better file gets the name and the other a number.
+  Tidy up under Tools > Duplicates first.
+- Two editions of an album that would end up in one folder are not mixed: one
+  moves, the other stays. `{version}` in the path tells them apart where the
+  files have that tag.
+- Lyrics move with their song. Covers, booklets and everything else in the
+  folder move once all of its music goes to the same place, and folders left
+  empty are removed. For an album split into disc folders they go into the
+  folder above.
+- If Beacon is stopped halfway, rename once more: it carries on, covers left
+  behind included.
+- A Synology NAS puts hidden `@eaDir` folders beside the music. Beacon leaves
+  them alone, so the old folders stay there with nothing else in them.
+- Playlists, favourites, ratings and plays in Beacon stay with the song. Other
+  programs that know the files by their path, a download client or a cue sheet
+  for example, no longer find them.
+- It can be undone for 30 days under Tools > Tags & files. A file that has moved on since
+  stays where it is.
+
+More answers are in [the FAQ on tags and renaming](../faq/tagging.md).
+
+## Importing new albums
+
+New music can wait in a folder of its own, the one your downloads or ripped
+CDs land in, until you file it into a library. Mount that folder at `/import`:
+
+```yaml
+volumes:
+  - /srv/music:/music
+  - /srv/import:/import
+```
+
+It has to lie outside of your music. If one is part of the other, Beacon says
+so and leaves it alone. With `PUID` set, that user has to be allowed to delete
+in the import folder too.
+
+Tools > Import then lists the albums in it, in the desktop layout and for
+administrators:
+
+1. **Beacon waits until an album has arrived.** Nothing in its folder may have
+   changed for a minute, and no download may be under way there. A folder with
+   disc folders in it (`CD1`, `CD2`) is one album. Loose files are sorted by
+   the album their tags name. Then it reads the tags, and shows how far it is.
+   Folders that hold parts of one album become one, if that is certain or one
+   edition at MusicBrainz has all of the songs. "Separate" undoes it.
+2. **It looks the album up at MusicBrainz** and sorts it into a group: "New",
+   "Better than yours", "Maybe one album", "Needs a look" or "Already there".
+3. **You pick the library and add them**, all of a group at once or only those
+   you select. Nothing is moved before you confirm. "Stop" leaves the albums
+   that still wait in the import folder.
+
+New albums get the tags from MusicBrainz. One without a clear match there needs
+a look, and its row says why: open it to choose another edition or to edit its
+tags by hand, or add it as it is. "Keep tags" leaves all albums as they are,
+and then nothing has to wait for MusicBrainz, which takes hours for thousands of
+albums. Then only an album whose files lack a title, artist or album name needs
+a look. A row also says when the songs join an album you have already, and
+the arrow shows which of its tracks they are. The headphones beside a song or an album play a short excerpt.
+
+**Joining two libraries:** mount the second one at `/import`, choose "Keep
+tags" if its tags are fine, and add everything under "New". Then replace what is
+listed under "Better than yours". What remains under "Already there" are songs
+you have, and you can delete those files yourself.
+
+The songs are tagged, named by the library's path (see "Renaming files") and
+filed. Lyrics go along with their song. Covers and booklets go along once all the
+music in their folder does. The originals are removed only after every song of
+the album is in its place. If something goes wrong before that, the album stays
+in the import folder as it was.
+
+- **Songs the library has already**, on the same album, are marked and stay in
+  the import folder. They are recognised as duplicates are: a live version, a
+  remix or another take is a song of its own, while a radio edit of the same
+  recording is shown as another cut of it. If you select one by hand, it is
+  added beside the one that is there.
+- **Replacing** many at once is under "Better than yours". It goes by format
+  and bitrate, and leaves other cuts alone. Open an album to see how the two
+  files compare. Beacon then also
+  listens to the library's file and says if it is damaged. Where the new one is
+  better, or the old one is damaged, "Replace" suggests itself; you can tick it
+  for any other song too. The new file takes the old one's place, name,
+  favourites, ratings, playlists and plays. The old one moves into
+  `.beacon-duplicates` and is deleted after 30 days. A new file that is
+  damaged itself replaces nothing. Lyrics that came with the new file replace
+  the old ones.
+- **Files a torrent client still shares** through a hard link stay where they
+  are, and so does everything in a folder mounted read-only (`:ro`). They are
+  copied, and not offered again.
+- **An import cannot be undone.** Its songs can be edited or deleted like any
+  others.
+
+More answers are in [the import FAQ](../faq/importing.md).
 
 ## Moving over from Navidrome, Jellyfin or Plex
 
@@ -390,6 +609,9 @@ Beacon's own and does some things differently:
   disagree on its name, artist or version, most of them win, where Navidrome
   takes the last file. One MusicBrainz id is one artist, named as most of its
   credits spell it.
+- **Lyrics from the internet** reach other apps without a plugin, from the
+  services switched on in the account's settings
+  ([Lyrics](../faq/lyrics.md)).
 
 Not part of it: scrobbling to Last.fm, public share links, the jukebox,
 plugins, the Jellyfin API and Navidrome's own web API, signing in through a

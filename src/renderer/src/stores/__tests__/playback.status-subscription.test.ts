@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { mount } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, watch } from 'vue'
 import { useConnectStore } from '../connect'
 import { useLibraryStore } from '../library'
 import { usePlaybackStore } from '../playback'
+import type { ConnectStatus } from '@/services/connect/types'
 import type { SubsonicClient } from '@/services/subsonic/client'
 import { getAudioEngine } from '@/services/audioEngine'
 import { makeSong, makeStatus } from './fixtures'
@@ -105,5 +106,70 @@ describe('the connect status subscription', () => {
     tick(8, 220)
     await Promise.resolve()
     expect(scrobble.mock.calls.filter(([, submission]) => submission)).toHaveLength(2)
+  })
+
+  it('counts no song this window slept through by the position of a later one', async () => {
+    mount(AppLike)
+    const playback = usePlaybackStore()
+    const connect = useConnectStore()
+    const scrobble = vi.fn().mockResolvedValue(undefined)
+    vi.spyOn(useLibraryStore(), 'client').mockReturnValue({
+      scrobble,
+    } as unknown as SubsonicClient)
+    const songs = ['a', 'b', 'c'].map((id) => makeSong(id, { duration: 300 }))
+    playback.setQueue(songs, 0)
+    const tick = async (elapsed: number) => {
+      connect.status = {
+        ...castingStatus(2, elapsed),
+        current_song: songs[2] as unknown as ConnectStatus['current_song'],
+        queue: songs.map(({ id }) => id),
+        song_starts: 9,
+      }
+      await flushPromises()
+    }
+
+    await tick(200)
+    await tick(202)
+
+    const counted = scrobble.mock.calls.filter(([, submission]) => submission)
+    expect(counted.map(([id]) => id)).toEqual(['c'])
+  })
+
+  // Position and song used to arrive a render apart, so Now Playing drew the
+  // old song at 0:00 in between and rebuilt the next song's card.
+  it.each([
+    ['the same queue', ['a', 'b']],
+    ['a queue connect has topped up', ['a', 'b', 'new']],
+  ])('moves on to the next song and its position in one render, with %s', async (_, queue) => {
+    mount(AppLike)
+    const playback = usePlaybackStore()
+    const connect = useConnectStore()
+    vi.spyOn(useLibraryStore(), 'client').mockReturnValue({
+      scrobble: vi.fn().mockResolvedValue(undefined),
+      getSong: vi.fn(() => new Promise(() => {})),
+    } as unknown as SubsonicClient)
+    const songs = [makeSong('a', { duration: 300 }), makeSong('b', { duration: 200 })]
+    playback.setQueue(songs, 0)
+    const tick = (index: number, elapsed: number, ids: string[]) => {
+      connect.status = {
+        ...castingStatus(index, elapsed),
+        queue: ids,
+        original_queue: ids,
+        current_song: songs[index] as unknown as ConnectStatus['current_song'],
+      }
+    }
+    tick(0, 295, ['a', 'b'])
+    await flushPromises()
+
+    const rendered: string[] = []
+    watch(
+      () => `${playback.currentSong?.id} ${playback.localPosition < 10 ? 'start' : 'end'}`,
+      (state) => rendered.push(state),
+      { flush: 'post' },
+    )
+    tick(1, 1, queue)
+    await flushPromises()
+
+    expect(rendered).toEqual(['b start'])
   })
 })

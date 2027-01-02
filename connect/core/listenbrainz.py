@@ -1,8 +1,8 @@
 """core/listenbrainz.py — ListenBrainz track lists and personalized
 recommendations, for the playlist builder and Home's recommendation shelf.
 
-Two kinds of query live here, both read-only and both keyed on a plain
-public ListenBrainz username:
+Three kinds of query live here, all read-only and none of them
+needing more than a plain public ListenBrainz username:
 
 1. **Track lists** — sitewide top recordings, one artist's most-listened
    recordings, and a person's own top recordings. Turning the returned names
@@ -16,7 +16,10 @@ public ListenBrainz username:
    recording MBIDs, so a second call resolves them into something worth
    showing (title, artist, release, cover art) via /1/metadata/recording.
 
-No API key and no token are needed for either: the stats, popularity and
+3. **Playlists** — public ones by name or link, and those ListenBrainz made
+   for a listener or the listener made themselves.
+
+No API key and no token are needed for any: the stats, popularity and
 CF endpoints are public, and a username is passed as a plain parameter the
 same way. A ListenBrainz *user token*
 would be a different thing entirely — it is a write credential (it can
@@ -31,7 +34,9 @@ recommendation path is two calls, so the second waits its turn.
 import asyncio
 import logging
 import random
+import re
 import time
+from collections import OrderedDict
 from urllib.parse import quote
 
 import httpx
@@ -47,6 +52,20 @@ _TIMEOUT = 15.0
 # 10-15s and can run longer — measured live 2026-09-20. The stats and
 # metadata endpoints answer instantly, so only the LB Radio calls get this.
 _RADIO_TIMEOUT = 45.0
+
+# A playlist search took 18 to 21 s, measured 2026-12-27.
+_SEARCH_TIMEOUT = 60.0
+# Shorter searches ListenBrainz refuses.
+_MIN_SEARCH = 3
+_PLAYLISTS_FOUND = 50
+_USER_PLAYLISTS = 100
+# As in core/deezer.py: a playlist is matched against the library whole, and
+# this only stops a gigantic one.
+_MAX_PLAYLIST_TRACKS = 500
+_PLAYLIST_LINK = re.compile(
+    r"https?://(?:www\.)?listenbrainz\.org/playlist/([0-9a-f-]{36})(?![0-9a-f-])", re.IGNORECASE
+)
+_JSPF = "https://musicbrainz.org/doc/jspf"
 
 # A page ceiling, not the builder's own limit: stops a hand-crafted request
 # from asking for a page the API would reject.
@@ -124,12 +143,19 @@ async def _throttle() -> None:
 
 
 async def _request(method: str, path: str, *, timeout: float = _TIMEOUT, **kwargs) -> object:
-    await _throttle()
     try:
-        resp = await _client.request(method, f"{_BASE_URL}{path}", timeout=timeout, **kwargs)
+        try:
+            await _throttle()
+            resp = await _client.request(method, f"{_BASE_URL}{path}", timeout=timeout, **kwargs)
+        except httpx.ConnectError:
+            # Its gateway drops some connections before the handshake is
+            # done: 3 of 14 on 2026-12-27. Nothing was sent, so once more.
+            await _throttle()
+            resp = await _client.request(method, f"{_BASE_URL}{path}", timeout=timeout, **kwargs)
     except httpx.HTTPError as e:
-        logger.warning(f"[listenbrainz] {path} failed: {e}")
-        raise ListenbrainzError(f"ListenBrainz request failed: {e}") from e
+        # repr: timeouts and dropped connections have no text of their own.
+        logger.warning(f"[listenbrainz] {path} failed: {e!r}")
+        raise ListenbrainzError("ListenBrainz did not answer") from e
 
     # 204 is a normal answer, not a failure: a user with no statistics yet,
     # or a profile the recommendation model has nothing for.
@@ -498,6 +524,136 @@ async def get_recommendations(username: str, limit: int) -> list[dict]:
     one metadata call to resolve its MBIDs."""
     mbids = await get_recommendation_mbids(username, limit)
     return await resolve_recordings(mbids)
+
+
+def _dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _playlist(entry: object) -> dict | None:
+    """What the builder's picker shows of a playlist. A list of playlists
+    comes without their tracks, so there is no count to show."""
+    playlist = _dict(_dict(entry).get("playlist"))
+    mbid = str(playlist.get("identifier") or "").rstrip("/").rsplit("/", 1)[-1]
+    title = (playlist.get("title") or "").strip()
+    if not mbid or not title:
+        return None
+    extension = _dict(_dict(playlist.get("extension")).get(f"{_JSPF}#playlist"))
+    return {
+        "id": mbid,
+        "title": title,
+        "owner": playlist.get("creator") or "",
+        "changed": extension.get("last_modified_at") or playlist.get("date") or "",
+    }
+
+
+def _playlists(data: object) -> list[dict]:
+    entries = _dict(data).get("playlists") or []
+    return [playlist for playlist in map(_playlist, entries) if playlist]
+
+
+async def _fetch_playlist(mbid: str) -> dict:
+    try:
+        return _dict(await _request("GET", f"/1/playlist/{quote(mbid, safe='')}"))
+    except ListenbrainzError as e:
+        if e.not_found:
+            raise ListenbrainzError("ListenBrainz has no such playlist", not_found=True) from e
+        raise
+
+
+async def search_playlists(query: str) -> list[dict]:
+    """Public playlists by name, or the one behind a pasted link."""
+    query = query.strip()
+    link = _PLAYLIST_LINK.match(query)
+    if link:
+        playlist = _playlist(await _fetch_playlist(link[1]))
+        return [playlist] if playlist else []
+    if len(query) < _MIN_SEARCH:
+        return []
+    return _playlists(
+        await _request(
+            "GET",
+            "/1/playlist/search",
+            params={"query": query, "count": _PLAYLISTS_FOUND},
+            timeout=_SEARCH_TIMEOUT,
+        )
+    )
+
+
+async def get_user_playlists(username: str) -> list[dict]:
+    """What ListenBrainz made for a listener (Weekly Jams, Weekly Exploration,
+    the year in review), then their own public playlists."""
+    path = f"/1/user/{quote(username, safe='')}/playlists"
+    params = {"count": _USER_PLAYLISTS}
+    made_for = await _request("GET", f"{path}/createdfor", params=params)
+    own = await _request("GET", path, params=params)
+    return _playlists(made_for) + _playlists(own)
+
+
+# The picker asks for a playlist's covers, and the builder for the same
+# playlist's tracks once it is picked.
+_PLAYLIST_TTL = 600.0
+_MAX_PLAYLISTS_KEPT = 200
+_playlists_kept: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
+
+# A tile of four, and as many names as fit a line.
+_SUMMARY_COVERS = 4
+_SUMMARY_ARTISTS = 5
+
+
+async def get_playlist_summary(mbid: str) -> dict:
+    """What tells one playlist from the next of the same name: how many tracks,
+    whose, and the first covers. Only the tracks themselves say, so this reads
+    the whole playlist."""
+    tracks = await get_playlist_tracks(mbid)
+    covers = dict.fromkeys(t["coverArtUrl"] for t in tracks if t["coverArtUrl"])
+    return {
+        "trackCount": len(tracks),
+        "coverArtUrls": list(covers)[:_SUMMARY_COVERS],
+        "artists": list(dict.fromkeys(t["artist"] for t in tracks))[:_SUMMARY_ARTISTS],
+    }
+
+
+async def get_playlist_tracks(mbid: str) -> list[dict]:
+    """A playlist's tracks, in its order. Remembered for _PLAYLIST_TTL."""
+    until, tracks = _playlists_kept.get(mbid, (0.0, []))
+    if time.monotonic() < until:
+        return tracks
+    tracks = await _fetch_playlist_tracks(mbid)
+    _playlists_kept[mbid] = (time.monotonic() + _PLAYLIST_TTL, tracks)
+    _playlists_kept.move_to_end(mbid)
+    while len(_playlists_kept) > _MAX_PLAYLISTS_KEPT:
+        _playlists_kept.popitem(last=False)
+    return tracks
+
+
+async def _fetch_playlist_tracks(mbid: str) -> list[dict]:
+    entries = _dict((await _fetch_playlist(mbid)).get("playlist")).get("track") or []
+    tracks = []
+    for entry in entries[:_MAX_PLAYLIST_TRACKS]:
+        entry = _dict(entry)
+        title = (entry.get("title") or "").strip()
+        artist = (entry.get("creator") or "").strip()
+        if not title or not artist:
+            continue
+        # A list, though JSPF's other writers use a plain string.
+        identifier = entry.get("identifier") or ""
+        if isinstance(identifier, list):
+            identifier = identifier[0] if identifier else ""
+        extension = _dict(_dict(entry.get("extension")).get(f"{_JSPF}#track"))
+        cover = _dict(extension.get("additional_metadata"))
+        duration = entry.get("duration")
+        tracks.append(
+            _track(
+                title,
+                artist,
+                mbid=str(identifier).rstrip("/").rsplit("/", 1)[-1],
+                album=(entry.get("album") or "").strip(),
+                cover_art_url=_cover_art_url(cover.get("caa_id"), cover.get("caa_release_mbid")),
+                duration=round(duration / 1000) if isinstance(duration, int | float) else 0,
+            )
+        )
+    return tracks
 
 
 # Home asks for these on every visit, and while the app starts once more for

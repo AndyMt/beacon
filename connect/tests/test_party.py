@@ -11,6 +11,8 @@ import asyncio
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import Response
@@ -19,15 +21,20 @@ from fastapi.testclient import TestClient
 import lyrics.lookup as lyrics_lookup
 import routes.coverart as coverart_module
 import routes.party as party_routes
+import routes.playback as playback_routes
+from core import account_settings, party_queue, queue_jump
 from core import fanart as fanart_module
-from core import queue_jump
-from core.party import Settings, clean_name, party
+from core.mix_engine import MixItem
+from core.mix_timeline import Timeline
+from core.party import Guest, Settings, clean_name, party
 from core.remote import KEEPALIVE_TIMEOUT, remote
 from core.session import build_status_dict
 from delivery.base import BaseDelivery
+from lyrics import LyricSource
 from main import app
 from media import SubsonicClient
 from media.base import Track
+from media.login_errors import SubsonicError
 
 ORIGIN = "http://testserver"
 
@@ -113,6 +120,14 @@ def _snapshot(queue_ids, index=0, requests=None, session_id=None, cover=True):
         "queue_index": index,
         "party_requests": requests or {},
     }
+
+
+def _update(snapshot: dict) -> None:
+    party.update_snapshot(snapshot, snapshot["session_id"])
+
+
+async def _receive(snapshot: dict) -> None:
+    await party.receive_snapshot(snapshot, snapshot["session_id"])
 
 
 # ── Credentials ─────────────────────────────────────────────────────────────
@@ -244,11 +259,11 @@ async def test_only_the_host_windows_snapshots_reach_the_guests(client):
     _start(client, tab_id="tab-phone")
     host = _snapshot(["a"])
     host["party_tab"] = "tab-phone"
-    await party.receive_snapshot(host)
+    await _receive(host)
     # The same account open on the desktop, pushing its own view.
     other = _snapshot(["z"])
     other["party_tab"] = None
-    await party.receive_snapshot(other)
+    await _receive(other)
     assert party.snapshot["current_song"]["title"] == "Title a"
 
 
@@ -441,7 +456,7 @@ def test_one_guest_alone_can_skip_at_a_third(client, relay):
     """1/3 of one guest rounds up to one vote - the share is what the host
     chose, with nothing added on top."""
     token = _start(client, skip_ratio=1 / 3)
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     [anna] = _guests(token, ["Anna"])
     _connect(anna)
     assert party.skip_needed() == 1
@@ -451,7 +466,7 @@ def test_one_guest_alone_can_skip_at_a_third(client, relay):
 
 def test_a_voter_counts_once(client, relay):
     token = _start(client, skip_ratio=1.0)
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     anna, ben = _guests(token, ["Anna", "Ben"])
     _connect(anna, ben)
     assert anna.post("/party/api/skip").status_code == 200
@@ -463,7 +478,7 @@ def test_a_voter_counts_once(client, relay):
 
 def test_skip_threshold_follows_connected_guests(client, relay):
     token = _start(client, skip_ratio=0.5)
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     guests = _guests(token, ["A", "B", "C", "D", "E", "F"])
     _connect(*guests)
     assert party.skip_needed() == 3
@@ -474,26 +489,87 @@ def test_skip_threshold_follows_connected_guests(client, relay):
     assert relay["commands"] == [("next", {})]
 
 
+@pytest.mark.parametrize(
+    ("changes", "possible"),
+    [
+        ({}, True),
+        ({"playing": False}, False),  # a skip would start the music again
+        ({"queue_index": 1}, False),  # the last song
+        ({"queue_index": 1, "repeat": "all"}, True),
+        ({"queue_index": 1, "autoplay": True}, True),
+    ],
+)
+def test_a_skip_needs_music_playing_and_a_next_song(client, relay, changes, possible):
+    token = _start(client)
+    _update({**_snapshot(["a", "b"]), **changes})
+    [anna] = _guests(token, ["Anna"])
+    _connect(anna)
+    assert anna.get("/party/api/state").json()["skip"]["enabled"] is possible
+    assert anna.post("/party/api/skip").status_code == (200 if possible else 409)
+    assert relay["commands"] == ([("next", {})] if possible else [])
+
+
+@pytest.mark.parametrize("how", ["leave", "kick"])
+def test_the_votes_left_may_be_enough_once_a_guest_goes(client, relay, how):
+    token = _start(client, skip_ratio=1.0)
+    _update(_snapshot(["a", "b"]))
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _connect(anna, ben)
+    anna.post("/party/api/skip")
+    assert relay["commands"] == []
+    if how == "leave":
+        ben.post("/party/api/leave")
+    else:
+        sid = ben.cookies.get("beacon_party")
+        client.delete(f"/party-host/guests/{party.sessions[sid].guest_id}")
+    assert relay["commands"] == [("next", {})]
+
+
+async def test_closing_the_page_recounts_the_votes_after_a_while(client, relay, monkeypatch):
+    monkeypatch.setattr(party_routes, "RECOUNT_SECONDS", 0)
+    token = _start(client, skip_ratio=1.0)
+    _update(_snapshot(["a", "b"]))
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _connect(anna, ben)
+    anna.post("/party/api/skip")
+    party.streams.pop(party.sessions[ben.cookies.get("beacon_party")].guest_id)
+    await party_routes._page_closed()
+    assert relay["commands"] == [("next", {})]
+
+
+async def test_votes_of_guests_who_are_gone_skip_nothing(client, relay, monkeypatch):
+    """Everybody's phone locked: nobody is left who wants the skip."""
+    monkeypatch.setattr(party_routes, "RECOUNT_SECONDS", 0)
+    token = _start(client, skip_ratio=1.0)
+    _update(_snapshot(["a", "b"]))
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _connect(anna, ben)
+    anna.post("/party/api/skip")
+    party.streams.clear()
+    await party_routes._page_closed()
+    assert relay["commands"] == []
+
+
 def test_votes_reset_when_the_song_changes(client, relay):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     anna, ben, cleo = _guests(token, ["Anna", "Ben", "Cleo"])
     _connect(anna, ben, cleo)
     anna.post("/party/api/skip")
-    party.update_snapshot(_snapshot(["a", "b"], index=1))
+    _update(_snapshot(["a", "b"], index=1))
     assert party.skip_votes == set()
 
 
 def test_skip_off_when_ratio_is_zero(client, guest_client, relay):
     token = _start(client, skip_ratio=0)
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_snapshot(["a"]))
     _join(guest_client, token)
     assert guest_client.post("/party/api/skip").status_code == 409
 
 
 def test_withdrawn_vote_no_longer_counts(client, relay):
     token = _start(client, skip_ratio=1.0)
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_snapshot(["a", "b"]))
     anna, ben = _guests(token, ["Anna", "Ben"])
     _connect(anna, ben)
     anna.post("/party/api/skip")
@@ -508,7 +584,7 @@ def test_withdrawn_vote_no_longer_counts(client, relay):
 def test_snapshot_is_filtered(client, guest_client):
     token = _start(client)
     requests = {"1": {"id": "r1", "guest_id": "someone-else", "guest_name": "Ben"}}
-    party.update_snapshot(_snapshot(["a", "b", "c"], index=0, requests=requests))
+    _update(_snapshot(["a", "b", "c"], index=0, requests=requests))
     _join(guest_client, token)
     body = guest_client.get("/party/api/state").json()
     text = str(body)
@@ -528,7 +604,7 @@ def test_own_requests_are_marked_and_counted(client, guest_client):
         "1": {"id": "r1", "guest_id": me, "guest_name": "Anna"},
         "2": {"id": "r2", "guest_id": "other", "guest_name": "Ben"},
     }
-    party.update_snapshot(_snapshot(["a", "b", "c"], requests=requests))
+    _update(_snapshot(["a", "b", "c"], requests=requests))
     body = guest_client.get("/party/api/state").json()
     assert body["upcoming"][0]["request"] == {"name": "Anna", "mine": True, "id": "r1"}
     assert "id" not in body["upcoming"][1]["request"]
@@ -545,7 +621,7 @@ def test_radio_hides_the_current_song_and_skip(client, guest_client):
         "favicon_hint": "https://station.example/logo.png",
         "now_playing": "Artist - Title",
     }
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     _join(guest_client, token)
     body = guest_client.get("/party/api/state").json()
     assert body["radio"]["name"] == "Station"
@@ -564,9 +640,9 @@ def _radio_snapshot(homepage="https://station.example", hint=""):
 
 def test_radio_logo_changes_url_per_station(client):
     _start(client)
-    party.update_snapshot(_radio_snapshot("https://one.example"))
+    _update(_radio_snapshot("https://one.example"))
     first = party.snapshot["radio"]["logo"]
-    party.update_snapshot(_radio_snapshot("https://two.example"))
+    _update(_radio_snapshot("https://two.example"))
     assert party.snapshot["radio"]["logo"] != first
 
 
@@ -584,7 +660,7 @@ def favicon_lookups(monkeypatch):
 
 def test_radio_logo_is_the_hosts_station_as_bytes(client, guest_client, favicon_lookups):
     token = _start(client)
-    party.update_snapshot(_radio_snapshot(hint="https://station.example/logo.png"))
+    _update(_radio_snapshot(hint="https://station.example/logo.png"))
     _join(guest_client, token)
     resp = guest_client.get(party.snapshot["radio"]["logo"])
     assert resp.status_code == 200
@@ -600,15 +676,15 @@ def test_radio_logo_is_the_hosts_station_as_bytes(client, guest_client, favicon_
 
 def test_radio_logo_is_gone_once_the_station_stops(client, guest_client, favicon_lookups):
     token = _start(client)
-    party.update_snapshot(_radio_snapshot())
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_radio_snapshot())
+    _update(_snapshot(["a"]))
     _join(guest_client, token)
     assert guest_client.get("/party/api/radio-logo?k=x").status_code == 404
 
 
 def test_radio_logo_requires_a_guest(client, guest_client):
     _start(client)
-    party.update_snapshot(_radio_snapshot())
+    _update(_radio_snapshot())
     assert guest_client.get("/party/api/radio-logo?k=x").status_code == 401
 
 
@@ -637,7 +713,7 @@ def subsonic_cover(default_session, monkeypatch):
 
 def test_cover_is_served_as_bytes_for_shown_artwork(client, guest_client, subsonic_cover):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=subsonic_cover.session_id))
+    _update(_snapshot(["a"], session_id=subsonic_cover.session_id))
     _join(guest_client, token)
     resp = guest_client.get("/party/api/cover?id=cov-a", follow_redirects=False)
     assert resp.status_code == 200
@@ -647,14 +723,14 @@ def test_cover_is_served_as_bytes_for_shown_artwork(client, guest_client, subson
 
 def test_cover_refuses_artwork_never_shown(client, guest_client, subsonic_cover):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=subsonic_cover.session_id))
+    _update(_snapshot(["a"], session_id=subsonic_cover.session_id))
     _join(guest_client, token)
     assert guest_client.get("/party/api/cover?id=cov-zzz").status_code == 404
 
 
 def test_cover_requires_a_guest(client, guest_client, subsonic_cover):
     _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=subsonic_cover.session_id))
+    _update(_snapshot(["a"], session_id=subsonic_cover.session_id))
     assert guest_client.get("/party/api/cover?id=cov-a").status_code == 401
 
 
@@ -750,7 +826,7 @@ def test_open_streams_are_capped_in_total(client, guest_client):
 def test_the_current_song_names_who_wished_for_it(client, guest_client):
     token = _start(client)
     requests = {"0": {"id": "r1", "guest_id": "someone", "guest_name": "Ben"}}
-    party.update_snapshot(_snapshot(["a", "b"], index=0, requests=requests))
+    _update(_snapshot(["a", "b"], index=0, requests=requests))
     _join(guest_client, token)
     current = guest_client.get("/party/api/state").json()["current_song"]
     assert current["wished_by"] == "Ben"
@@ -858,27 +934,27 @@ async def test_events_heartbeat_while_the_party_runs():
 
 def test_guests_hear_about_a_seek_but_not_about_every_tick(client):
     _start(client)
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_snapshot(["a"]))
     before = party.snapshot
     ticking = dict(_snapshot(["a"]), position=before["position"] + 0.3)
-    party.update_snapshot(ticking)
+    _update(ticking)
     assert not party._worth_telling(before, party.snapshot)
     seeked = dict(_snapshot(["a"]), position=before["position"] + 60)
-    party.update_snapshot(seeked)
+    _update(seeked)
     assert party._worth_telling(before, party.snapshot)
 
 
 def test_anything_but_the_position_is_worth_telling(client):
     _start(client)
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     before = party.snapshot
-    party.update_snapshot(_snapshot(["a", "b"], index=1))
+    _update(_snapshot(["a", "b"], index=1))
     assert party._worth_telling(before, party.snapshot)
 
 
 def test_snapshot_says_whether_it_casts_but_not_where(client, guest_client):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_snapshot(["a"]))
     _join(guest_client, token)
     body = guest_client.get("/party/api/state").json()
     assert body["casting"] is True
@@ -891,7 +967,7 @@ def test_snapshot_says_whether_it_casts_but_not_where(client, guest_client):
 
 def test_lyrics_are_the_hosts_and_only_for_the_playing_song(client, guest_client):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     lines = [{"time": 1.0, "text": "First"}, {"time": 3.0, "text": "Second"}]
     assert (
         client.post(
@@ -903,7 +979,7 @@ def test_lyrics_are_the_hosts_and_only_for_the_playing_song(client, guest_client
     _join(guest_client, token)
     body = guest_client.get("/party/api/lyrics").json()
     assert body["lines"] == lines and body["offset"] == 0.4 and body["synced"] is True
-    party.update_snapshot(_snapshot(["a", "b"], index=1))
+    _update(_snapshot(["a", "b"], index=1))
     assert guest_client.get("/party/api/lyrics").json()["lines"] == []
 
 
@@ -912,6 +988,66 @@ def test_guests_cannot_push_lyrics(client, guest_client):
     _join(guest_client, token)
     resp = guest_client.post("/party-host/lyrics", json={"song_id": "a", "lines": []})
     assert resp.status_code == 401
+
+
+def _words_kept(words, text="Hello, it's me"):
+    party.set_lyrics("a", True, 0, [{"time": 6, "text": text, "words": words}])
+    [line] = party.lyrics["lines"]
+    assert line["text"] == text[:500]
+    return line.get("words")
+
+
+def test_word_times_reach_the_guests(client, guest_client):
+    token = _start(client)
+    _update(_snapshot(["a"]))
+    _join(guest_client, token)
+    words = [{"from": 0, "time": 6.05}, {"from": 7, "time": 9}]
+    lines = [
+        {"time": 6, "text": "Hello, you", "words": words, "ends": 11.5},
+        {"time": 10, "text": "No"},
+    ]
+    client.post("/party-host/lyrics", json={"song_id": "a", "synced": True, "lines": lines})
+    assert guest_client.get("/party/api/lyrics").json()["lines"] == lines
+
+
+@pytest.mark.parametrize("bad", [5, "9", None, True, float("nan"), float("inf"), 10**400])
+def test_an_end_that_cannot_be_right_leaves_the_word_times(client, bad):
+    line = {"time": 6, "text": "Oh", "words": [{"from": 0, "time": 6}], "ends": bad}
+    party.set_lyrics("a", True, 0, [line])
+    assert party.lyrics["lines"] == [{k: line[k] for k in ("time", "text", "words")}]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"from": 14, "time": 9},
+        {"from": 3, "time": 9},
+        {"from": -1, "time": 9},
+        {"from": "7", "time": 9},
+        {"from": True, "time": 9},
+        {"from": 7, "time": "9"},
+        {"from": 7, "time": None},
+        {"from": 7, "time": float("nan")},
+        {"from": 7, "time": float("inf")},
+        {"from": 7, "time": 10**400},
+        {"from": 7, "time": -1},
+        "word",
+    ],
+)
+def test_one_bad_word_time_drops_them_but_not_the_line(client, bad):
+    assert _words_kept([{"from": 3, "time": 6}, bad]) is None
+
+
+def test_word_times_are_bounded(client):
+    many = [{"from": i, "time": 6} for i in range(201)]
+    assert len(_words_kept(many[:200], "x" * 300)) == 200
+    assert _words_kept(many, "x" * 300) is None
+    # Beyond where the text is cut off.
+    assert _words_kept([{"from": 499, "time": 6}], "x" * 600)
+    assert _words_kept([{"from": 500, "time": 6}], "x" * 600) is None
+    assert _words_kept("no list") is None
+    # Counted as the host's JavaScript does.
+    assert _words_kept([{"from": 3, "time": 6}], "\U0001f3b5 a")
 
 
 def test_lyrics_are_bounded(client):
@@ -925,7 +1061,7 @@ def test_backdrop_is_only_the_hosts_image(client, guest_client, monkeypatch):
     token = _start(client)
     snapshot = _snapshot(["a"])
     snapshot["party_backdrop"] = "https://assets.fanart.tv/fanart/music/x/bg.jpg"
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     _join(guest_client, token)
     asked = []
     monkeypatch.setattr("core.fanart.get_cached_image", lambda url: asked.append(url) or b"jpeg")
@@ -937,7 +1073,7 @@ def test_backdrop_is_only_the_hosts_image(client, guest_client, monkeypatch):
 
 def test_no_backdrop_without_one_from_the_host(client, guest_client):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_snapshot(["a"]))
     _join(guest_client, token)
     assert guest_client.get("/party/api/backdrop").status_code == 404
 
@@ -955,6 +1091,12 @@ class _Speaker(BaseDelivery):
 
     async def stop(self) -> None:
         pass
+
+
+async def _until(done) -> None:
+    async with asyncio.timeout(5):
+        while not done():
+            await asyncio.sleep(0.005)
 
 
 def _cast(session, queue_ids, index=0):
@@ -978,7 +1120,7 @@ def _titles(state: dict) -> tuple[str | None, list[str]]:
 
 def test_the_party_outlives_a_sleeping_window_while_the_host_casts(client, default_session):
     _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b"])
     remote.last_keepalive = time.time() - KEEPALIVE_TIMEOUT - 1
     assert party.is_stale() is False
@@ -989,7 +1131,7 @@ def test_the_party_outlives_a_sleeping_window_while_the_host_casts(client, defau
 
 def test_a_station_cast_still_needs_the_window(client, default_session):
     _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=default_session.session_id))
+    _update(_snapshot(["a"], session_id=default_session.session_id))
     _cast(default_session, ["a"])
     default_session.state.radio_info = {"url": "http://station.example/live"}
     remote.last_keepalive = time.time() - KEEPALIVE_TIMEOUT - 1
@@ -998,7 +1140,7 @@ def test_a_station_cast_still_needs_the_window(client, default_session):
 
 def test_guests_follow_the_cast_while_the_window_sleeps(client, guest_client, default_session):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b", "c"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b", "c"], session_id=default_session.session_id))
     _join(guest_client, token)
     # The speaker moved on to b on its own; the window never said so.
     _cast(default_session, ["a", "b", "c"], index=1)
@@ -1010,7 +1152,7 @@ def test_guests_follow_the_cast_while_the_window_sleeps(client, guest_client, de
 
 def test_a_pause_at_the_speaker_reaches_the_guests(client, default_session):
     _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b"])
     default_session.state.clock.pause(42.0)
     party.rebuild()
@@ -1019,7 +1161,7 @@ def test_a_pause_at_the_speaker_reaches_the_guests(client, default_session):
 
 def test_a_song_the_window_never_showed_is_left_out(client, default_session):
     _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     # An autoplay top-up made while the window slept: only its id is known.
     _cast(default_session, ["a", "b", "z"])
     party.rebuild()
@@ -1030,7 +1172,7 @@ def test_a_wish_follows_its_song_when_the_cast_queue_changes(client, default_ses
     _start(client)
     requests = {"2": {"id": "r1", "guest_id": "g1", "guest_name": "Anna"}}
     snapshot = _snapshot(["a", "b", "c"], requests=requests, session_id=default_session.session_id)
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     _cast(default_session, ["a", "b", "c"], index=1)
     party.rebuild()
     assert party.snapshot["upcoming"][0]["request"]["name"] == "Anna"
@@ -1049,7 +1191,7 @@ def test_background_and_lyrics_only_for_the_song_the_window_knew(client, default
     snapshot = _snapshot(["a", "b"], session_id=default_session.session_id)
     snapshot["party_backdrop"] = "https://assets.fanart.tv/a.jpg"
     snapshot["party_lyrics_key"] = "a:lrclib"
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     _cast(default_session, ["a", "b"])
     party.rebuild()
     assert party.snapshot["backdrop"] is True
@@ -1065,12 +1207,12 @@ async def test_connect_looks_up_the_lyrics_a_sleeping_window_never_named(
     client, guest_client, default_session, monkeypatch
 ):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b"], index=1)
     _join(guest_client, token)
     asked = []
 
-    async def fake_auto(song):
+    async def fake_auto(song, sources):
         asked.append(song["title"])
         return {"synced": True, "lines": [{"time": 1.0, "text": "Found by connect"}]}
 
@@ -1086,13 +1228,33 @@ async def test_connect_looks_up_the_lyrics_a_sleeping_window_never_named(
     assert state["lyrics_key"] == "b:connect"
 
 
+async def test_connect_asks_no_service_the_host_switched_off(
+    client, guest_client, default_session, monkeypatch
+):
+    host = ("subsonic", "https://music.example", "alice")
+    default_session.settings_identity = host
+    account_settings.save(*host, {"lyricsProviders": ["NetEase"], "fanartEnabled": False})
+    token = _start(client)
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _cast(default_session, ["a", "b"], index=1)
+    _join(guest_client, token)
+    lyrics = AsyncMock(return_value=None)
+    art = AsyncMock(return_value=None)
+    monkeypatch.setattr(lyrics_lookup, "auto_for_party", lyrics)
+    monkeypatch.setattr(fanart_module, "get_artist_art", art)
+    party.rebuild()
+    await asyncio.sleep(0.05)
+    assert lyrics.await_args.args[1] == [LyricSource.NETEASE]
+    art.assert_not_awaited()
+
+
 async def test_connect_looks_up_a_song_once(client, default_session, monkeypatch):
     _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=default_session.session_id))
+    _update(_snapshot(["a"], session_id=default_session.session_id))
     _cast(default_session, ["a"])
     asked = []
 
-    async def fake_auto(song):
+    async def fake_auto(song, sources):
         asked.append(song["title"])
         return {"synced": True, "lines": [{"time": 1.0, "text": "x"}]}
 
@@ -1107,7 +1269,7 @@ async def test_connect_looks_up_the_background_a_sleeping_window_never_named(
     client, guest_client, default_session, monkeypatch
 ):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b"], index=1)
     _join(guest_client, token)
     asked = []
@@ -1132,15 +1294,13 @@ async def test_connect_looks_up_the_background_a_sleeping_window_never_named(
 
 def test_local_playback_still_comes_from_the_window(client, default_session):
     _start(client)
-    party.update_snapshot(
-        _snapshot(["a", "b", "c"], index=1, session_id=default_session.session_id)
-    )
+    _update(_snapshot(["a", "b", "c"], index=1, session_id=default_session.session_id))
     assert _titles(party.snapshot) == ("Title b", ["Title c"])
 
 
 async def test_guests_hear_of_the_next_track_without_the_window(default_session):
     party.enable()
-    await party.receive_snapshot(_snapshot(["a", "b", "c"], session_id=default_session.session_id))
+    await _receive(_snapshot(["a", "b", "c"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b", "c"])
     guest_updates = party.event_bus.subscribe()
     await asyncio.sleep(0.05)
@@ -1177,7 +1337,7 @@ def server_library(default_session, monkeypatch):
 
 def test_search_works_with_the_window_asleep_while_casting(client, guest_client, server_library):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=server_library.session_id))
+    _update(_snapshot(["a", "b"], session_id=server_library.session_id))
     _join(guest_client, token)
     _cast(server_library, ["a", "b"])
     remote.renderer_connected = False  # the host's phone is locked
@@ -1191,7 +1351,7 @@ def test_search_works_with_the_window_asleep_while_casting(client, guest_client,
 
 def test_without_a_cast_search_still_asks_the_window(client, guest_client, server_library):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=server_library.session_id))
+    _update(_snapshot(["a"], session_id=server_library.session_id))
     _join(guest_client, token)
     remote.renderer_connected = False
     assert guest_client.get("/party/api/songs?search=found").status_code == 503
@@ -1201,7 +1361,7 @@ def test_a_music_server_that_fails_is_reported_as_such(
     client, guest_client, default_session, monkeypatch
 ):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=default_session.session_id))
+    _update(_snapshot(["a"], session_id=default_session.session_id))
     _join(guest_client, token)
     _cast(default_session, ["a"])
 
@@ -1216,7 +1376,7 @@ def test_a_music_server_that_fails_is_reported_as_such(
 
 def test_a_song_found_by_a_guest_is_known_once_it_is_queued(client, guest_client, server_library):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=server_library.session_id))
+    _update(_snapshot(["a"], session_id=server_library.session_id))
     _join(guest_client, token)
     _cast(server_library, ["a"])
     guest_client.get("/party/api/songs?search=found")
@@ -1234,7 +1394,7 @@ async def test_a_queue_song_nobody_named_is_looked_up(default_session, monkeypat
 
     monkeypatch.setattr(default_session.media, "get_track", get_track)
     party.enable()
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     # An autoplay top-up made while the window slept.
     _cast(default_session, ["a", "b", "z"])
     guest_updates = party.event_bus.subscribe()
@@ -1253,7 +1413,7 @@ async def test_a_song_the_server_cannot_find_is_not_asked_for_again(default_sess
 
     monkeypatch.setattr(default_session.media, "get_track", get_track)
     party.enable()
-    party.update_snapshot(_snapshot(["a"], session_id=default_session.session_id))
+    _update(_snapshot(["a"], session_id=default_session.session_id))
     _cast(default_session, ["a", "gone"])
     for _ in range(3):
         party.rebuild()
@@ -1266,10 +1426,18 @@ async def test_a_song_the_server_cannot_find_is_not_asked_for_again(default_sess
 
 
 @pytest.fixture
-def casting_party(client, default_session):
-    """A party whose host casts ['now', 'h1', 'h2'] and whose window sleeps."""
+def casting_party(client, default_session, monkeypatch):
+    """A party whose host casts ['now', 'h1', 'h2'] and whose window sleeps.
+    The media server has every song but "gone"."""
+
+    async def answer(media, endpoint, **params):
+        if params["id"] == "gone":
+            raise SubsonicError(70, "data not found")
+        return {"song": {"id": params["id"]}}
+
+    monkeypatch.setattr(party_routes.party_library, "subsonic_call", answer)
     token = _start(client)
-    party.update_snapshot(_snapshot(["now", "h1", "h2"], session_id=default_session.session_id))
+    _update(_snapshot(["now", "h1", "h2"], session_id=default_session.session_id))
     _cast(default_session, ["now", "h1", "h2"])
     default_session.state.original_queue = ["now", "h1", "h2"]
     remote.renderer_connected = False
@@ -1349,6 +1517,229 @@ def test_a_guest_withdraws_their_own_wish_on_the_cast(casting_party):
     assert [(r.song_id, r.position) for r in party.cast_requests] == [("b1", 1)]
 
 
+def test_withdrawing_a_wish_leaves_the_hosts_own_song_in_the_queue(casting_party):
+    token, session = casting_party
+    session.state.queue = ["now", "h1", "h2", "h3", "h4"]
+    (anna, ben) = _guests(token, ["Anna", "Ben"])
+    _wish(anna, "h3")
+    _wish(ben, "b1")
+    assert _queue(session) == ["now", "h3", "b1", "h1", "h2", "h4"]
+    assert anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}").status_code == 200
+    # Back behind the song it came after, and no longer anybody's wish.
+    assert _queue(session) == ["now", "b1", "h1", "h2", "h3", "h4"]
+    assert [(r.song_id, r.position) for r in party.cast_requests] == [("b1", 1)]
+
+
+def test_it_stays_where_it_is_once_its_old_place_has_gone_by(casting_party):
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "h1")
+    anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}")
+    assert _queue(session) == ["now", "h1", "h2"]
+    assert party.cast_requests == []
+
+
+def test_whose_song_it_was_survives_the_way_to_the_window_and_back(casting_party):
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "h2")
+    assert build_status_dict(session)["party_requests"][0]["came_after"] == "h1"
+    snapshot = _snapshot(["now", "h2", "h1"], requests=party_queue.requests_by_position(party))
+    party_queue.adopt_from_window(party, snapshot)
+    assert party.cast_requests[0].came_after == "h1"
+
+
+def test_a_song_the_server_does_not_have_is_refused(casting_party):
+    """A cast ends at a song that cannot be found."""
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    assert _wish(anna, "gone").status_code == 404
+    assert _queue(session) == ["now", "h1", "h2"]
+
+
+def test_a_wish_carried_off_does_not_drag_the_next_ones_along(casting_party):
+    token, session = casting_party
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _wish(anna, "a1")
+    session.state.queue = ["now", "h1", "h2", "h3", "h4", "h5", "a1"]  # shuffled
+    _wish(ben, "b1")
+    assert _queue(session) == ["now", "b1", "h1", "h2", "h3", "h4", "h5", "a1"]
+
+
+def test_a_song_the_host_plays_next_does_not_break_the_turns(casting_party):
+    token, session = casting_party
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _wish(anna, "a1")
+    session.state.queue = ["now", "host", "a1", "h1", "h2"]
+    _wish(ben, "b1")
+    assert _queue(session) == ["now", "host", "a1", "b1", "h1", "h2"]
+
+
+def test_a_wish_far_back_counts_towards_the_limit_shown(casting_party):
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    session.state.queue = ["now", *[f"x{i}" for i in range(120)], "a1"]
+    party.rebuild()
+    assert anna.get("/party/api/state").json()["limits"]["pending"] == 1
+
+
+def test_a_settled_wish_offers_no_withdrawing(mixing_party):
+    token, _, mixing = mixing_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    assert "id" in anna.get("/party/api/state").json()["upcoming"][0]["request"]
+    mixing.settled = True
+    party.rebuild()
+    request = anna.get("/party/api/state").json()["upcoming"][0]["request"]
+    assert request == {"name": "Anna", "mine": True}
+
+
+def test_neither_does_one_the_hosts_window_has_settled_on(client):
+    token = _start(client)
+    (anna,) = _guests(token, ["Anna"])
+    guest_id = next(iter(party.sessions.values())).guest_id
+    wish = {"1": {"id": "r1", "guest_id": guest_id, "guest_name": "Anna"}}
+    _update({**_snapshot(["a", "b"], requests=wish), "queue_locked_index": 1})
+    assert "id" not in anna.get("/party/api/state").json()["upcoming"][0]["request"]
+
+
+@pytest.mark.parametrize("cast", [True, False])
+def test_under_repeat_one_the_next_song_is_the_same_again(client, default_session, cast):
+    _start(client)
+    _update({**_snapshot(["a", "b"], session_id=default_session.session_id), "repeat": "one"})
+    if cast:
+        _cast(default_session, ["a", "b"])
+        default_session.state.repeat_mode = "one"
+    assert party.host_hearing().next_song_id == "a"
+
+
+async def test_an_artist_coming_round_again_has_their_background_again(
+    default_session, monkeypatch
+):
+    from core import lookups_allowed
+
+    async def art(artist):
+        return {"background": f"http://f/{artist}", "backgrounds": []}
+
+    monkeypatch.setattr(lookups_allowed, "fanart", lambda _: True)
+    monkeypatch.setattr(fanart_module, "get_artist_art", art)
+    party.enable()
+    _update(_snapshot(["x"], session_id=default_session.session_id))
+    _cast(default_session, ["s1", "s2", "s3"])
+    shown = []
+    for song_id, artist in (("s1", "A"), ("s2", "B"), ("s3", "A")):
+        default_session.state.current_track = Track(
+            id=song_id, title=song_id, artist=artist, duration=100
+        )
+        party.rebuild()
+        await _until(lambda artist=artist: artist in party._backdrops)
+        party.rebuild()
+        shown.append(party.backdrop_url)
+    assert shown == ["http://f/A", "http://f/B", "http://f/A"]
+
+
+async def test_guests_see_a_cast_end_while_the_window_sleeps(default_session):
+    party.enable()
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _cast(default_session, ["a", "b"], index=1)
+    party.rebuild()
+    follow = asyncio.create_task(party._follow_cast())
+    try:
+        await asyncio.sleep(0)
+        default_session.state.active_delivery = None
+        await default_session.event_bus.broadcast(build_status_dict(default_session))
+        await _until(lambda: not party.snapshot["casting"])
+    finally:
+        follow.cancel()
+    assert party.snapshot["playing"] is False
+    # The song the cast got to, not the one the window saw last.
+    assert party.snapshot["current_song"]["title"] == "Title b"
+    # And it stays like that until the window speaks up.
+    party.rebuild()
+    assert party.snapshot["playing"] is False
+
+
+def _start_queue(session, song_ids, index=0) -> None:
+    request = playback_routes.PlayRequest(song_ids=song_ids, original_queue=song_ids)
+    playback_routes._take_queue(session, request, index)
+
+
+def test_wishes_stay_when_the_host_starts_another_queue(casting_party):
+    token, session = casting_party
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _wish(anna, "a1")
+    _wish(ben, "h2")
+    album = ["n1", "n2", "n3"]
+    _start_queue(session, album, index=1)
+    assert _queue(session) == ["n1", "n2", "a1", "h2", "n3"]
+    assert session.state.original_queue == ["n1", "n2", "a1", "h2", "n3"]
+    assert album == ["n1", "n2", "n3"]
+    assert [(r.song_id, r.position) for r in party.cast_requests] == [("a1", 2), ("h2", 3)]
+    # h2's old place went with the old queue: withdrawn, it is gone.
+    ben.delete(f"/party/api/wishes/{party.cast_requests[1].id}")
+    assert _queue(session) == ["n1", "n2", "a1", "n3"]
+
+
+def test_a_wish_the_new_queue_starts_behind_is_still_to_come(casting_party):
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    _start_queue(session, ["a1", "n1", "n2"], index=1)
+    assert _queue(session) == ["a1", "n1", "a1", "n2"]
+    assert [(r.song_id, r.position) for r in party.cast_requests] == [("a1", 2)]
+
+
+def test_a_queue_that_holds_the_wishes_is_taken_as_it_is(casting_party):
+    """What the host's window sends, which has carried them over itself."""
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    _start_queue(session, ["a1", "n1", "a1", "n2"], index=1)
+    assert _queue(session) == ["a1", "n1", "a1", "n2"]
+    assert [(r.song_id, r.position) for r in party.cast_requests] == [("a1", 2)]
+
+
+def test_a_wish_keeps_its_place_beside_one_the_new_queue_holds(casting_party):
+    token, session = casting_party
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _wish(anna, "a1")
+    _wish(ben, "b1")
+    _start_queue(session, ["n1", "n2", "b1"])
+    assert _queue(session) == ["n1", "a1", "n2", "b1"]
+    assert {r.song_id: r.position for r in party.cast_requests} == {"a1": 1, "b1": 3}
+
+
+def test_picking_a_later_song_of_the_same_queue_leaves_the_wishes_behind(casting_party):
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    _start_queue(session, ["now", "a1", "h1", "h2"], index=3)
+    assert _queue(session) == ["now", "a1", "h1", "h2"]
+    party.rebuild()
+    assert party.cast_requests == []
+
+
+def test_the_wish_that_is_playing_is_not_taken_along(casting_party):
+    token, session = casting_party
+    anna, ben = _guests(token, ["Anna", "Ben"])
+    _wish(anna, "a1")
+    _wish(ben, "b1")
+    _cast(session, ["now", "a1", "b1", "h1"], index=1)
+    _start_queue(session, ["n1", "n2"])
+    assert _queue(session) == ["n1", "b1", "n2"]
+    assert [r.song_id for r in party.cast_requests] == ["b1"]
+
+
+def test_another_sessions_new_queue_gets_no_wishes(casting_party):
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    party.host_session_id = "someone-else"
+    _start_queue(session, ["n1", "n2"])
+    assert _queue(session) == ["n1", "n2"]
+
+
 def test_a_wish_that_is_playing_cannot_be_withdrawn(casting_party):
     token, session = casting_party
     (anna,) = _guests(token, ["Anna"])
@@ -1356,6 +1747,181 @@ def test_a_wish_that_is_playing_cannot_be_withdrawn(casting_party):
     session.state.queue_index = 1
     request_id = party.cast_requests[0].id
     assert anna.delete(f"/party/api/wishes/{request_id}").status_code == 404
+
+
+@pytest.fixture
+def mixing_party(casting_party, monkeypatch):
+    """casting_party with transitions on. `settled`: whether the mix can no
+    longer be talked out of its next song."""
+    from core.mix_engine import MixEngine, MixItem
+
+    token, session = casting_party
+    mix = MixEngine(MixItem("now", 0), 0.0, AsyncMock(), AsyncMock())
+    session.state.mix = mix
+    mixing = SimpleNamespace(settled=False, changed=MagicMock())
+    heard, coming = MixItem("now", 0), lambda: MixItem(session.state.queue[1], 1)
+    monkeypatch.setattr(mix, "settled", lambda _: [heard, *([coming()] if mixing.settled else [])])
+    monkeypatch.setattr(mix, "queue_changed", mixing.changed)
+    return token, session, mixing
+
+
+def test_the_mix_is_told_of_a_wish_and_its_withdrawal(mixing_party):
+    """It asked for its next song up to 90 s before the end, and played that
+    one past a wish made after it."""
+    token, _, mixing = mixing_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    assert mixing.changed.call_count == 1
+    _wish(anna, "h2")
+    assert mixing.changed.call_count == 2
+    anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}")
+    assert mixing.changed.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("song_id", "queue"),
+    [
+        ("a1", ["now", "h1", "a1", "h2"]),
+        ("h2", ["now", "h1", "h2"]),
+        ("h1", ["now", "h1", "h2"]),
+    ],
+)
+def test_a_wish_goes_behind_the_song_the_mix_has_settled_on(mixing_party, song_id, queue):
+    token, session, mixing = mixing_party
+    mixing.settled = True
+    (anna,) = _guests(token, ["Anna"])
+    assert _wish(anna, song_id).status_code == 200
+    assert _queue(session) == queue
+    assert party.cast_requests[0].position == queue.index(song_id)
+
+
+@pytest.fixture
+def running_mix(casting_party):
+    """casting_party with a real mix: 30 s of "now", then whatever a test
+    marks as rendered with `render(second, song_id)`."""
+    from core.mix_engine import MixEngine, MixItem
+
+    token, session = casting_party
+    st = session.state
+    st.mix = MixEngine(MixItem("now", 0), 0.0, AsyncMock(), AsyncMock())
+    st.is_streaming = True
+
+    def render(second, song_id):
+        index = st.queue.index(song_id)
+        item = MixItem(song_id, index)
+        st.mix.timeline.mark(second * 44100, song_id, index, 0.0, playing=True, payload=item)
+
+    return token, session, render
+
+
+def test_a_wish_goes_behind_a_settled_song_further_on(running_mix):
+    """h1's server was away: the mix passed it over and settled on h2."""
+    token, session, render = running_mix
+    render(30, "h2")
+    session.state.clock.start(20.0)
+    (anna,) = _guests(token, ["Anna"])
+    assert _wish(anna, "a1").status_code == 200
+    assert _queue(session) == ["now", "h1", "h2", "a1"]
+    assert build_status_dict(session)["locked_song_ids"] == ["h2"]
+
+
+def test_a_wish_goes_behind_every_song_rendered_already(running_mix):
+    """h1 is so short that h2 is settled as well."""
+    token, session, render = running_mix
+    session.state.queue.append("h3")
+    render(30, "h1")
+    render(34, "h2")
+    session.state.clock.start(25.0)
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    assert _queue(session) == ["now", "h1", "h2", "a1", "h3"]
+    assert build_status_dict(session)["locked_song_ids"] == ["h1", "h2"]
+
+
+def test_a_wish_goes_by_the_song_heard_not_by_the_queue_index(running_mix):
+    """A resync moved the clock past the change while follow() slept."""
+    token, session, render = running_mix
+    render(30, "h1")
+    session.state.clock.start(32.0)
+    assert session.state.queue_index == 0
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    assert _queue(session) == ["now", "h1", "a1", "h2"]
+
+
+def test_a_wish_that_has_just_begun_cannot_be_withdrawn(running_mix):
+    token, session, render = running_mix
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    render(30, "a1")
+    session.state.clock.start(32.0)
+    assert session.state.queue_index == 0
+    assert anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}").status_code == 404
+    assert _queue(session) == ["now", "a1", "h1", "h2"]
+
+
+def test_the_queue_starting_over_settles_nothing_further_on(running_mix):
+    token, session, render = running_mix
+    st = session.state
+    st.repeat_mode = "all"
+    st.queue, st.queue_index = ["h1", "now", "h2"], 1
+    render(30, "h1")  # h2's server is away
+    st.clock.start(20.0)
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    assert _queue(session) == ["h1", "now", "a1", "h2"]
+
+
+def test_withdrawing_a_song_queued_again_takes_the_wish_out_of_the_order(casting_party):
+    """Not the one that has played: switching shuffle off would bring the
+    withdrawn song back."""
+    token, session = casting_party
+    st = session.state
+    st.queue, st.queue_index = ["s", "now", "h1"], 1
+    st.original_queue = ["s", "now", "h1"]
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "s")
+    assert st.original_queue == ["s", "now", "s", "h1"]
+    anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}")
+    assert _queue(session) == ["s", "now", "h1"]
+    assert st.original_queue == ["s", "now", "h1"]
+
+
+def test_withdrawing_leaves_the_played_copy_wherever_shuffle_has_it(casting_party):
+    token, session = casting_party
+    st = session.state
+    st.queue, st.queue_index = ["s", "now", "h1"], 1
+    st.original_queue = ["now", "h1", "s"]
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "s")
+    anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}")
+    assert st.original_queue == ["now", "h1", "s"]
+
+
+@pytest.mark.parametrize(
+    ("queue", "wished"),
+    [
+        (["now", "x", "h1", "x", "h2"], "h2"),  # behind the second x
+        (["now", "x", "h1", "h2", "x"], "h1"),  # behind the first
+        (["x", "h1", "h2", "x"], "h1"),  # comes next anyway: not moved at all
+    ],
+)
+def test_a_withdrawn_song_goes_back_behind_the_right_one_of_two(casting_party, queue, wished):
+    token, session = casting_party
+    session.state.queue = list(queue)
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, wished)
+    anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}")
+    assert _queue(session) == queue
+
+
+def test_a_wish_the_mix_has_settled_on_cannot_be_withdrawn(mixing_party):
+    token, session, mixing = mixing_party
+    (anna,) = _guests(token, ["Anna"])
+    _wish(anna, "a1")
+    mixing.settled = True
+    assert anna.delete(f"/party/api/wishes/{party.cast_requests[0].id}").status_code == 404
+    assert _queue(session) == ["now", "a1", "h1", "h2"]
 
 
 def test_a_window_waking_with_an_old_queue_cannot_undo_a_wish(client, casting_party):
@@ -1411,12 +1977,37 @@ def test_a_wish_is_let_go_once_it_has_played(casting_party):
 def test_wishes_taken_before_the_cast_carry_over(client, default_session):
     _start(client)
     requests = {"1": {"id": "r1", "guest_id": "g1", "guest_name": "Anna"}}
-    party.update_snapshot(
+    _update(
         _snapshot(["now", "a1", "h1"], requests=requests, session_id=default_session.session_id)
     )
     _cast(default_session, ["now", "a1", "h1"])
     party.rebuild()
     assert [(r.id, r.position, r.guest_name) for r in party.cast_requests] == [("r1", 1, "Anna")]
+
+
+async def _stopped_while(session, edit):
+    """`edit` under way as the host stops the cast."""
+    async with session.play_lock:
+        task = asyncio.create_task(edit)
+        await asyncio.sleep(0.01)
+        st = session.state
+        st.active_delivery, st.current_track, st.queue, st.queue_index = None, None, [], 0
+    return await task
+
+
+async def test_a_wish_as_the_cast_ends_goes_to_the_hosts_window(casting_party, monkeypatch):
+    _, session = casting_party
+    relayed = AsyncMock()
+    monkeypatch.setattr(party_routes, "relay_command", relayed)
+    guest = Guest("g1", "Anna", "")
+    await _stopped_while(session, party_routes.wish(party_routes.WishRequest(song_id="a1"), guest))
+    assert relayed.await_args.args[0] == "party-wish"
+    assert relayed.await_args.args[1]["songId"] == "a1"
+    assert session.state.queue == [] and party.cast_requests == []
+    # And one taken back.
+    _cast(session, ["now", "h1"])
+    await _stopped_while(session, party_routes.withdraw("r1", guest))
+    assert relayed.await_args.args[0] == "party-withdraw"
 
 
 def test_the_window_gets_the_wishes_back_when_the_cast_ends(casting_party):
@@ -1435,15 +2026,79 @@ def test_a_skip_vote_skips_the_cast_itself(casting_party, monkeypatch):
     party.settings.skip_ratio = 0.5
     skipped = []
 
-    async def fake_advance(s):
-        skipped.append(s)
+    async def fake_advance(s, song_id):
+        skipped.append((s, song_id))
         return True
 
     monkeypatch.setattr(party_routes, "advance_now", fake_advance)
     (anna,) = _guests(token, ["Anna"])
     _connect(anna)
     assert anna.post("/party/api/skip").status_code == 200
-    assert skipped == [session]
+    assert skipped == [(session, "now")]
+
+
+@pytest.mark.parametrize("also_asked", ["a vote", "the host's next"])
+async def test_a_vote_does_not_skip_the_song_after_the_one_it_was_for(
+    default_session, monkeypatch, also_asked
+):
+    """The guests' page shows the old song until the speaker has answered."""
+    from core import queue_advance
+
+    party.enable(1)
+    _update(_snapshot(["a", "b", "c"], session_id=default_session.session_id))
+    _cast(default_session, ["a", "b", "c"])
+    guests = [Guest("g1", "Anna", ""), Guest("g2", "Ben", "")]
+    for guest in guests:
+        party.sessions[guest.guest_id] = guest
+        party.streams[guest.guest_id] = 1
+    assert party.skip_needed() == 1
+
+    async def resolve(session, track_id, context):
+        return Track(id=track_id, title=track_id, artist="Artist", duration=200)
+
+    async def dispatch(session, target, track):
+        session.state.current_track = track
+        await asyncio.sleep(0.05)
+        return True
+
+    monkeypatch.setattr(queue_advance, "resolve_track", resolve)
+    monkeypatch.setattr(queue_advance, "dispatch_queued_track", dispatch)
+    first = (
+        party_routes.vote_skip(guests[0])
+        if also_asked == "a vote"
+        else queue_jump.jump_to(default_session, 1, "Next")
+    )
+    task = asyncio.create_task(first)
+    await asyncio.sleep(0.02)
+    await party_routes.vote_skip(guests[1])
+    await task
+    assert default_session.state.current_track.id == "b"
+
+
+def test_there_is_no_skipping_a_preview(casting_party):
+    token, session = casting_party
+    (anna,) = _guests(token, ["Anna"])
+    _connect(anna)
+    assert party.can_skip()
+    session.state.preview = SimpleNamespace(describe=dict, index=0)
+    assert anna.get("/party/api/state").json()["skip"]["enabled"] is False
+    assert anna.post("/party/api/skip").status_code == 409
+
+
+@pytest.mark.parametrize("index", [0, 2])
+def test_guests_see_what_follows_a_song_waiting_to_fade_in(casting_party, index):
+    """Up from there, wherever the song still heard is in the queue."""
+    _, session = casting_party
+    st = session.state
+    st.current_track = Track(id=st.queue[index], title="", artist="", duration=200)
+    st.queue_index = 1
+    picked = MixItem("h1", 1)
+    st.mix = SimpleNamespace(
+        picked=picked, settled=lambda _: [picked], timeline=Timeline(), stop=lambda: None
+    )
+    party.rebuild()
+    assert [song["id"] for song in party.snapshot["upcoming"]] == ["h1", "h2"]
+    assert party.snapshot["has_next"]
 
 
 async def test_advance_now_moves_the_cast_on(default_session, monkeypatch):
@@ -1531,7 +2186,7 @@ def test_visualizer_only_follows_a_cast(client):
     _start(client)
     snapshot = _snapshot(["a"])
     snapshot["casting"] = []
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     assert party._host_feed() is None
 
 
@@ -1557,7 +2212,7 @@ async def test_visualizer_listens_without_taking_the_hosts_frames(default_sessio
     feed = FakeFeed()
     default_session.visualizer = feed
     party.enable()
-    party.update_snapshot(_snapshot(["a"], session_id=default_session.session_id))
+    _update(_snapshot(["a"], session_id=default_session.session_id))
     queue = party.watch_visualizer()
     await asyncio.sleep(0.05)
     assert feed.subscribed == 1
@@ -1574,7 +2229,7 @@ def test_guests_step_through_the_hosts_backgrounds_only(client, guest_client, mo
     urls = [f"https://assets.fanart.tv/fanart/music/x/bg{n}.jpg" for n in range(3)]
     snapshot["party_backdrop"] = urls[1]
     snapshot["party_backdrops"] = urls
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     _join(guest_client, token)
     asked = []
     monkeypatch.setattr("core.fanart.get_cached_image", lambda url: asked.append(url) or b"jpeg")
@@ -1592,7 +2247,7 @@ def test_backdrop_list_is_bounded_and_keeps_the_hosts_pick(client):
     snapshot = _snapshot(["a"])
     snapshot["party_backdrop"] = "https://assets.fanart.tv/host.jpg"
     snapshot["party_backdrops"] = [f"https://assets.fanart.tv/{n}.jpg" for n in range(100)] + [7]
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     assert len(party.backdrop_urls) == 31
     assert party.backdrop_urls[0] == "https://assets.fanart.tv/host.jpg"
 
@@ -1797,7 +2452,7 @@ async def test_guests_get_the_timeline_with_songs_they_may_see(fake_broadcaster)
     from core.party_broadcast import TimelineEntry
 
     _listening_party()
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     broadcaster = await party.listen()
     broadcaster.timeline = [
         TimelineEntry(0.0, "a", 30.0, True),
@@ -1818,7 +2473,7 @@ async def test_guests_get_the_timeline_with_songs_they_may_see(fake_broadcaster)
 def test_the_stream_follows_the_hosts_window_while_it_plays_locally(client):
     _start(client)
     snapshot = dict(_snapshot(["a", "b"]), position=40.0, duration=200, party_gain=0.5)
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     party.tab_snapshot_at = time.time() - 2.0
     hearing = party.host_hearing()
     assert hearing.song_id == "a"
@@ -1831,7 +2486,7 @@ def test_the_stream_follows_the_hosts_window_while_it_plays_locally(client):
 
 def test_a_paused_window_is_not_moved_on(client):
     _start(client)
-    party.update_snapshot(dict(_snapshot(["a"]), playing=False, position=40.0))
+    _update(dict(_snapshot(["a"]), playing=False, position=40.0))
     party.tab_snapshot_at = time.time() - 30.0
     hearing = party.host_hearing()
     assert hearing.playing is False
@@ -1841,7 +2496,7 @@ def test_a_paused_window_is_not_moved_on(client):
 
 def test_a_gain_out_of_range_is_ignored(client):
     _start(client)
-    party.update_snapshot(dict(_snapshot(["a"]), party_gain=1000))
+    _update(dict(_snapshot(["a"]), party_gain=1000))
     assert party.host_hearing().gain == 1.0
 
 
@@ -1849,7 +2504,7 @@ def test_a_station_is_followed_by_its_own_address(client):
     _start(client)
     snapshot = _radio_snapshot()
     snapshot["radio"]["stream_url"] = "https://station.example/live.mp3"
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     hearing = party.host_hearing()
     assert hearing.radio_url == "https://station.example/live.mp3"
     assert hearing.song_id is None and hearing.playing is True
@@ -1863,13 +2518,13 @@ def test_a_station_address_that_is_not_http_is_not_decoded(client):
     _start(client)
     snapshot = _radio_snapshot()
     snapshot["radio"]["stream_url"] = "file:///etc/passwd"
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     assert party.host_hearing() is None
 
 
 def test_the_stream_follows_the_cast_while_the_host_casts(client, default_session):
     _start(client)
-    party.update_snapshot(_snapshot(["x"], session_id=default_session.session_id))
+    _update(_snapshot(["x"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b", "c"], index=1)
     st = default_session.state
     st.clock.start(25.0)
@@ -1884,6 +2539,8 @@ def test_the_stream_follows_the_cast_while_the_host_casts(client, default_sessio
 
 
 class _FakeEngine:
+    picked = None
+
     def __init__(self, epoch):
         from core.mix_timeline import Timeline
 
@@ -1908,21 +2565,21 @@ def test_the_windows_mix_is_followed_by_its_stream_time(client, default_session,
     monkeypatch.setitem(local_mixes._mixes, (default_session.session_id, "p1"), mix)
     about = {"player": "p1", "epoch": "e1", "stream_time": 300.0}
     snapshot = dict(_snapshot(["a"], session_id=default_session.session_id), party_mix=about)
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     party.tab_snapshot_at = time.time() - 2.0
     hearing = party.host_hearing()
     assert hearing.mix is engine
     assert hearing.mix_time == pytest.approx(302.0, abs=0.2)
     # An answer about an older run of the mix is no answer.
-    party.update_snapshot(dict(snapshot, party_mix=dict(about, epoch="old")))
+    _update(dict(snapshot, party_mix=dict(about, epoch="old")))
     assert party.host_hearing().mix is None
-    party.update_snapshot(dict(snapshot, party_mix=dict(about, player="other")))
+    _update(dict(snapshot, party_mix=dict(about, player="other")))
     assert party.host_hearing().mix is None
 
 
 def test_a_cast_mix_is_followed_by_its_clock(client, default_session):
     _start(client)
-    party.update_snapshot(_snapshot(["x"], session_id=default_session.session_id))
+    _update(_snapshot(["x"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b"], index=0)
     st = default_session.state
     st.mix = _FakeEngine("e1")
@@ -1937,7 +2594,7 @@ async def test_the_stream_is_decoded_from_the_hosts_media_server(
     client, default_session, monkeypatch
 ):
     _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id=default_session.session_id))
+    _update(_snapshot(["a"], session_id=default_session.session_id))
     monkeypatch.setattr(
         default_session.media, "get_stream_url", lambda song_id: f"http://nav/stream/{song_id}"
     )
@@ -1990,7 +2647,7 @@ def test_guests_get_the_waveform_of_the_song_playing_only(client, guest_client, 
 
     monkeypatch.setattr(party, "_stream_url", stream_url)
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"]))
+    _update(_snapshot(["a", "b"]))
     _join(guest_client, token)
     assert guest_client.get("/party/api/waveform?id=a").json() == {"peaks": [0.1, 0.5]}
     # Queued, not playing: nothing to show yet, and no decode for it.
@@ -2003,7 +2660,7 @@ async def test_a_listening_guest_gets_the_waveform_of_what_it_still_hears(fake_b
     from core.party_broadcast import TimelineEntry
 
     _listening_party()
-    party.update_snapshot(_snapshot(["b"]))
+    _update(_snapshot(["b"]))
     broadcaster = await party.listen()
     broadcaster.timeline = [TimelineEntry(0.0, "a", 0.0, True), TimelineEntry(9.0, "b", 0.0, True)]
     assert party.playing_song_ids() == {"a", "b"}
@@ -2026,7 +2683,7 @@ async def test_guests_asking_at_once_share_one_decode(fake_broadcaster, monkeypa
     monkeypatch.setattr(party, "_stream_url", stream_url)
     _sid, guest = _listening_party()
     _, other = party.join("Ben", "203.0.113.6")
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_snapshot(["a"]))
     first = asyncio.create_task(party_routes.guest_waveform(id="a", guest=guest))
     second = asyncio.create_task(party_routes.guest_waveform(id="a", guest=other))
     await asyncio.sleep(0)
@@ -2147,7 +2804,7 @@ def test_an_album_the_host_does_not_have_is_not_found(client, guest_client, rela
 def test_a_renderer_error_that_is_no_refusal_stays_an_error(client, guest_client, relay):
     token = _start(client)
     _join(guest_client, token)
-    party.update_snapshot(_snapshot(["a"]))
+    _update(_snapshot(["a"]))
     relay["answers"]["party-wish"] = "renderer exploded"
     resp = guest_client.post("/party/api/wishes", json={"song_id": "b"})
     assert resp.status_code == 502
@@ -2155,7 +2812,7 @@ def test_a_renderer_error_that_is_no_refusal_stays_an_error(client, guest_client
 
 def test_cover_without_the_hosts_session_is_not_found(client, guest_client):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a"], session_id="gone"))
+    _update(_snapshot(["a"], session_id="gone"))
     _join(guest_client, token)
     guest_client.get("/party/api/state")
     assert "cov-a" in party.covers
@@ -2166,7 +2823,7 @@ def _with_backdrop(client, guest_client):
     token = _start(client)
     snapshot = _snapshot(["a"])
     snapshot["party_backdrop"] = "https://assets.fanart.tv/fanart/music/x/bg.jpg"
-    party.update_snapshot(snapshot)
+    _update(snapshot)
     _join(guest_client, token)
 
 
@@ -2199,7 +2856,7 @@ def test_a_backdrop_that_cannot_be_fetched_is_not_found(client, guest_client, mo
 async def test_events_tell_the_guest_of_every_change():
     _, gen, _ = await _open_stream()
     try:
-        party.update_snapshot(_snapshot(["a", "b"], index=1))
+        _update(_snapshot(["a", "b"], index=1))
         await party.broadcast()
         update = await gen.__anext__()
         assert update.startswith("data: ") and '"title": "Title b"' in update
@@ -2320,6 +2977,28 @@ def test_pruning_forgets_keys_with_nothing_left_in_their_window(monkeypatch):
     assert list(limiter._hits) == ["recent"]
 
 
+def test_the_rate_limiter_remembers_only_what_it_counted(monkeypatch):
+    import core.party as party_module
+
+    now = [1000.0]
+    monkeypatch.setattr(party_module.time, "monotonic", lambda: now[0])
+    limiter = party_module.RateLimiter()
+    assert not limiter.exceeded("asked", 1, 60)
+    assert not limiter._hits
+    long = "k" * 100_000
+    assert limiter.hit(long, 1, 60) and limiter.exceeded(long, 1, 60)
+    assert not limiter.exceeded(long + "x", 1, 60)
+    assert max(map(len, limiter._hits)) < 1000
+    limiter.hit("longer window", 1, 600)
+    now[0] += 61
+    limiter.exceeded("asked", 1, 60)
+    assert limiter.exceeded("longer window", 1, 600)
+    # Nothing has to be counted for the rest to go.
+    now[0] += 600
+    limiter.exceeded("asked", 1, 60)
+    assert not limiter._hits
+
+
 def test_artwork_and_song_memory_stay_bounded(monkeypatch):
     import core.party as party_module
 
@@ -2359,12 +3038,12 @@ async def test_a_failing_lyrics_lookup_is_not_retried_for_the_song(
     client, guest_client, default_session, monkeypatch
 ):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b"], index=1)
     _join(guest_client, token)
     asked = []
 
-    async def broken(song):
+    async def broken(song, sources):
         asked.append(song["id"])
         raise RuntimeError("lrclib down")
 
@@ -2381,7 +3060,7 @@ async def test_a_failing_background_lookup_leaves_no_backdrop(
     client, guest_client, default_session, monkeypatch
 ):
     token = _start(client)
-    party.update_snapshot(_snapshot(["a", "b"], session_id=default_session.session_id))
+    _update(_snapshot(["a", "b"], session_id=default_session.session_id))
     _cast(default_session, ["a", "b"], index=1)
     _join(guest_client, token)
 

@@ -24,6 +24,7 @@ import * as directives from 'vuetify/directives'
 import '@/assets/main.css'
 import 'vuetify/styles'
 import { i18n } from '@/i18n'
+import { useLibraryStore } from '@/stores/library'
 import { usePlaybackStore } from '@/stores/playback'
 import { useDrawersStore } from '@/stores/drawers'
 import MobileNowPlayingView from '../mobile/MobileNowPlayingView.vue'
@@ -40,10 +41,11 @@ import {
 } from '@/services/imageBrightness'
 
 // A network lookup the layout under test does not care about.
-vi.mock('@/services/connect/fanart', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/services/connect/fanart')>()),
-  getArtistArt: vi.fn().mockResolvedValue(null),
-}))
+// Spied on, not a factory with importOriginal(): the stores import this module
+// in a circle, and in a browser the factory and the original then wait for
+// each other for ever.
+vi.mock('@/services/connect/fanart', { spy: true })
+vi.mocked(getArtistArt).mockResolvedValue(null)
 
 const vuetify = createVuetify({ components, directives })
 const wrappers: VueWrapper[] = []
@@ -196,6 +198,35 @@ describe('Now Playing on the phone', () => {
     // Within a small margin of the largest square that fits. The previous
     // 60cqw put this at roughly 65%.
     expect(art.width / roomForArtwork()).toBeGreaterThan(0.9)
+  })
+
+  it('keeps the menu and the heart clear of a long title at 360x740', async () => {
+    await mountSongWithBackground(360, 740, false, 'A title long enough to fill both of its lines')
+    const title = box('.now-playing__title')
+    const left = box('.now-playing__favorite')
+    const right = box('.now-playing__more')
+
+    expect(left.left).toBeGreaterThanOrEqual(0)
+    expect(left.right).toBeLessThanOrEqual(title.left + 4)
+    expect(right.left).toBeGreaterThanOrEqual(title.right - 4)
+    expect(right.right).toBeLessThanOrEqual(360)
+  })
+
+  it('keeps the menu on the song it was opened for when the next one begins', async () => {
+    vi.spyOn(useLibraryStore(), 'fetchPlaylists').mockResolvedValue()
+    const wrapper = await mountAt(390, 844)
+    const playback = usePlaybackStore()
+    playback.queue = [makeSong('s1'), makeSong('s2')]
+    document.querySelector<HTMLElement>('.now-playing__more')!.click()
+    await wrapper.vm.$nextTick()
+    const sheet = wrapper.getComponent({ name: 'MobileSongActionSheet' })
+    expect(sheet.props('modelValue')).toBe(true)
+
+    playback.currentIndex = 1
+    await wrapper.vm.$nextTick()
+
+    expect(sheet.props('modelValue')).toBe(true)
+    expect(sheet.props('song')?.id).toBe('s1')
   })
 
   it.each(ALL)('never overflows the stage at %ix%i', async (w, h) => {

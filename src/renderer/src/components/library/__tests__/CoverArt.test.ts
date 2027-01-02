@@ -9,6 +9,8 @@ import { useAuthStore } from '@/stores/auth'
 import {
   fetchArtistImageBatched,
   fetchCoverArtBatched,
+  heldArtistImage,
+  heldCoverArt,
   NoArtistImageError,
 } from '@/services/connect/coverArtBatch'
 import {
@@ -31,6 +33,8 @@ vi.mock('@/services/connect/coverArtBatch', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/connect/coverArtBatch')>()),
   fetchCoverArtBatched: vi.fn(),
   fetchArtistImageBatched: vi.fn(),
+  heldCoverArt: vi.fn(),
+  heldArtistImage: vi.fn(),
 }))
 
 // Same boundary for a radio station's logo, and NoRadioFaviconError has to
@@ -196,7 +200,7 @@ function unmount(wrapper: ReturnType<typeof mount>) {
 }
 
 function hasImage(wrapper: ReturnType<typeof mountCover>): boolean {
-  return wrapper.find('.v-img').exists()
+  return wrapper.find('img').exists()
 }
 
 describe('CoverArt', () => {
@@ -212,6 +216,8 @@ describe('CoverArt', () => {
     vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver)
     vi.mocked(fetchCoverArtBatched).mockImplementation(fakeFetchCoverArtBatched)
     vi.mocked(fetchArtistImageBatched).mockImplementation(fakeFetchArtistImageBatched)
+    vi.mocked(heldCoverArt).mockReset()
+    vi.mocked(heldArtistImage).mockReset()
     // jsdom has neither, and the component's whole point is that it holds
     // the image itself rather than letting <img src> fetch it.
     let n = 0
@@ -241,6 +247,15 @@ describe('CoverArt', () => {
     expect(requests).toHaveLength(0)
   })
 
+  it('only moves the skeleton of a cover in view', async () => {
+    const wrapper = mountCover()
+    const still = () => wrapper.getComponent({ name: 'VSkeletonLoader' }).props('boilerplate')
+    expect(still()).toBe(true)
+    lastObserver().emit(true)
+    await wrapper.vm.$nextTick()
+    expect(still()).toBe(false)
+  })
+
   it('fetches and shows a cover the scroll comes to rest on', async () => {
     const wrapper = await scrollIntoRest(mountCover())
     expect(requests[0]!.id).toBe('cover-1')
@@ -268,25 +283,20 @@ describe('CoverArt', () => {
     // skeleton for the length of a download is a step backwards, which is
     // what a large photo made visible.
     //
-    // One v-img, not two: it takes both URLs and swaps them itself, keeping
-    // the small one up until the real one has decoded and transitioning
-    // between them. Rendering them as separate elements — which this did at
-    // first — has Vue unmount one and mount the other, and that shows as a
-    // flicker at exactly the moment the better picture arrives.
+    // So the small one's element has to stay while the real one arrives
+    // beside it: taken down first, that shows as a flicker at exactly the
+    // moment the better picture is there.
     const wrapper = await scrollIntoRest(mountCover({ lazySrc: 'https://art/small.jpg' }))
 
-    const element = wrapper.get('.v-img').element
+    const element = wrapper.get('img').element
     expect(wrapper.html()).toContain('https://art/small.jpg')
     expect(wrapper.html()).not.toContain('cover-art-skeleton')
 
     requests[0]!.succeed()
     await flush()
 
-    // The same node, still: this is the assertion that a v-if/v-else pair
-    // cannot satisfy, because Vue tears the first one down to put the
-    // second one up. Counting elements would not catch it — only one of
-    // the two ever renders at a time either way.
-    expect(wrapper.get('.v-img').element).toBe(element)
+    // The same node, still: what a v-if/v-else pair would not do.
+    expect(wrapper.get('img[src="https://art/small.jpg"]').element).toBe(element)
     expect(wrapper.html()).toContain('blob:cover-1')
   })
 
@@ -552,11 +562,79 @@ describe('CoverArt', () => {
     expect(requests).toHaveLength(1)
   })
 
+  describe('a cover still in memory', () => {
+    const PHOTO = 'http://cdn.example/artist.jpg'
+    const fades = (wrapper: ReturnType<typeof mountCover>) =>
+      !wrapper.getComponent({ name: 'CoverFrame' }).props('instant')
+
+    it('is shown the moment it comes into view, without a fade', async () => {
+      vi.mocked(heldCoverArt).mockReturnValue(new Blob(['img']))
+      const wrapper = mountCover()
+      expect(URL.createObjectURL).not.toHaveBeenCalled()
+
+      lastObserver().emit(true)
+      await nextTick()
+
+      expect(wrapper.html()).toContain('blob:cover-1')
+      expect(fades(wrapper)).toBe(false)
+      vi.advanceTimersByTime(5000)
+      await flush()
+      expect(requests).toHaveLength(0)
+      unmount(wrapper)
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:cover-1')
+    })
+
+    it('needs no place in the queue', async () => {
+      for (let i = 0; i < MAX; i++) await scrollIntoRest(mountCover())
+      vi.mocked(heldCoverArt).mockReturnValue(new Blob(['img']))
+      const wrapper = mountCover()
+
+      lastObserver().emit(true)
+      await nextTick()
+
+      expect(hasImage(wrapper)).toBe(true)
+    })
+
+    it('does not stand in for a photo that may still load', async () => {
+      vi.mocked(heldCoverArt).mockReturnValue(new Blob(['img']))
+      const wrapper = await scrollIntoRest(mountCover({ imageUrl: PHOTO }))
+
+      expect(hasImage(wrapper)).toBe(false)
+      expect(requests.map((r) => r.id)).toEqual([PHOTO])
+    })
+
+    it('is shown for an artist known to have no photo', async () => {
+      vi.mocked(heldArtistImage).mockReturnValue(null)
+      vi.mocked(heldCoverArt).mockReturnValue(new Blob(['img']))
+      const wrapper = mountCover({ imageUrl: PHOTO })
+
+      lastObserver().emit(true)
+      await nextTick()
+
+      expect(hasImage(wrapper)).toBe(true)
+    })
+
+    it('fades in the next one that has to be fetched', async () => {
+      vi.mocked(heldCoverArt).mockReturnValueOnce(new Blob(['img']))
+      const wrapper = mountCover()
+      lastObserver().emit(true)
+      await nextTick()
+
+      await wrapper.setProps({ coverArtId: 'cover-2' })
+      await flush()
+      requests[0]!.succeed()
+      await flush()
+
+      expect(wrapper.html()).toContain('blob:cover-2')
+      expect(fades(wrapper)).toBe(true)
+    })
+  })
+
   // ── cancelling what nobody is looking at any more ─────────────────────────
-  // The reason the fetching isn't left to <v-img src>: a request already on
-  // the wire has to be stoppable. Vuetify's VImg renders a plain <img>, and
-  // whether tearing that down aborts the request is up to the browser's
-  // garbage collector — not something to build a network budget on.
+  // The reason the fetching isn't left to <img src>: a request already on
+  // the wire has to be stoppable, and whether tearing an <img> down aborts it
+  // is up to the browser's garbage collector — not something to build a
+  // network budget on.
 
   it('aborts a fetch still on the wire when the cover scrolls out of view', async () => {
     await scrollIntoRest(mountCover())
@@ -740,6 +818,32 @@ describe('CoverArt', () => {
     expect(hasImage(wrapper)).toBe(true)
   })
 
+  it('keeps its picture on screen while a larger copy of it is fetched', async () => {
+    const wrapper = await scrollIntoRest(mountCover({ size: 156 }))
+    requests[0]!.succeed()
+    await flush()
+
+    await wrapper.setProps({ size: 164 })
+    await flush()
+
+    expect(requests[1]).toMatchObject({ id: 'cover-1', size: 320 })
+    expect(hasImage(wrapper)).toBe(true)
+    requests[1]!.succeed()
+    await flush()
+    expect(wrapper.get('img').attributes('src')).toBe('blob:cover-2')
+  })
+
+  it('drops its picture at once when the cover becomes another one', async () => {
+    const wrapper = await scrollIntoRest(mountCover())
+    requests[0]!.succeed()
+    await flush()
+
+    await wrapper.setProps({ coverArtId: 'cover-2' })
+    await flush()
+
+    expect(hasImage(wrapper)).toBe(false)
+  })
+
   it('does not orphan a still-queued load when candidates change before it ever starts', async () => {
     for (let i = 0; i < MAX; i++) await scrollIntoRest(mountCover())
     // The (MAX+1)th has no slot yet - still sitting in `waiting`.
@@ -818,7 +922,7 @@ describe('CoverArt', () => {
       requests[0]!.succeed()
       await flush()
 
-      expect(wrapper.findComponent({ name: 'VImg' }).props('cover')).toBe(true)
+      expect(wrapper.getComponent({ name: 'CoverFrame' }).props('contain')).toBe(false)
     })
 
     it('fits the whole image when asked, for art that is not square', async () => {
@@ -829,7 +933,7 @@ describe('CoverArt', () => {
       requests[0]!.succeed()
       await flush()
 
-      expect(wrapper.findComponent({ name: 'VImg' }).props('cover')).toBe(false)
+      expect(wrapper.getComponent({ name: 'CoverFrame' }).props('contain')).toBe(true)
     })
   })
 

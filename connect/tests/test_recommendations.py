@@ -1646,3 +1646,25 @@ def test_cached_mbids_reads_the_cache_once_for_any_number_of_names():
         recommendations.cached_mbids([f"artist {i}" for i in range(300)])
 
     assert load.call_count == 1
+
+
+async def test_an_entity_merged_into_another_is_followed_there(monkeypatch):
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/old"):
+            return httpx.Response(301, headers={"location": "/ws/2/release/new?fmt=json"})
+        return httpx.Response(200, json={"id": "new"})
+
+    monkeypatch.setattr(recommendations._client, "_transport", httpx.MockTransport(answer))
+    assert await recommendations.mb_get("release/old", {}) == {"id": "new"}
+
+
+async def test_get_artist_bio_by_id_is_not_looked_up_by_name():
+    found = AsyncMock(return_value="singer")
+    ref = AsyncMock(return_value={"wikidata": None, "wikipedia": None})
+    with (
+        patch.object(recommendations, "resolve_mbid", found),
+        patch.object(recommendations, "_get_wiki_ref", ref),
+    ):
+        assert await recommendations.get_artist_bio("Fergie", "en", "dj-id") is None
+    ref.assert_awaited_once_with("dj-id")
+    found.assert_not_awaited()

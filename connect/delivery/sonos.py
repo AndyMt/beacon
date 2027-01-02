@@ -51,6 +51,9 @@ def halt_if_possible(action) -> bool:
 # caching would barely ever hit.
 _device_cache: dict = {}
 
+# (connect, read) seconds for the one request that confirms a cached device.
+_CONFIRM_TIMEOUT = (2, 3)
+
 
 def _cached_device(target: str):
     """The cached device for `target`, confirmed to still be that speaker, or
@@ -66,7 +69,8 @@ def _cached_device(target: str):
     if device is None:
         return None
     try:
-        info = device.get_speaker_info(refresh=True)
+        # SoCo waits forever by default, and the caller holds play_lock.
+        info = device.get_speaker_info(refresh=True, timeout=_CONFIRM_TIMEOUT)
     except Exception as e:
         logger.debug(f"[Sonos:{target}] cached device no longer answering ({e}) — rediscovering")
         _device_cache.pop(target.lower(), None)
@@ -177,6 +181,7 @@ class SonosDelivery(BaseDelivery):
     """Controls a Sonos speaker via SoCo."""
 
     SUPPORTS_POSITION: bool = True
+    POSITION_STEP = 1.0
     # Confirmed the hard way (see docs/investigations/casting/copy-tier-ignores-device-limits.md):
     # a 24-bit/96kHz FLAC
     # sent as-is reported ERROR_UNSUPPORTED_FREQ over UPnP eventing and
@@ -402,6 +407,11 @@ class SonosDelivery(BaseDelivery):
         info = await asyncio.to_thread(device.get_current_track_info)
         uri = info.get("uri")
         return _undo_dispatch_uri(uri) if uri else None
+
+    async def has_stopped(self) -> bool:
+        device = await asyncio.to_thread(self._get_device)
+        transport = await asyncio.to_thread(device.get_current_transport_info)
+        return transport.get("current_transport_state") == "STOPPED"
 
     async def describe_transport(self) -> str | None:
         # Which of these explains a restart: a duration the speaker made up

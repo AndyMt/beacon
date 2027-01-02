@@ -1,25 +1,26 @@
 """core/session.py — Per-user Connect session state.
 
-Replaces the old single global Context/AppState (still in core/state.py, now
-shrunk to just the operator-configured fixed targets) with one SessionState
-per logged-in user, identified by the X-Connect-Session header/query param
-the frontend derives from their media-server login (see
-connect-session-id.ts). Callers with no session id fall back to
-DEFAULT_SESSION_ID, reproducing the old single-session behavior unchanged.
+One SessionState per signed-in account, shared by its devices. /config works
+out which one from the verified login and hands the device a key to it
+(core/session_keys.py), which comes back as X-Connect-Session or ?session=.
 """
 
 import asyncio
 import logging
 import os
+import secrets
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
+from dataclasses import dataclass
 
-from fastapi import Header, HTTPException, Query
+from fastapi import Depends, Header, HTTPException, Query
 
 from delivery import BaseDelivery, DeliveryManager
 from media import MediaClient, SubsonicClient
+from media.login_errors import REASON_REJECTED, LoginFailed
 
-from . import guest, icy_metadata, local_mixes, radio_ads, radio_history, title_match
+from . import auth, guest, icy_metadata, local_mixes, radio_ads, radio_history, title_match
 from .claims import claims, is_remote
 from .device_volume import pushes_volume
 from .local_address import on_default_address
@@ -27,6 +28,7 @@ from .loop_health import peak_lag
 from .play_history import Account
 from .radio_position import RadioPositionTracker
 from .radio_relay import RadioRelay
+from .song_ahead import SongsAhead
 from .state import (
     AppState,
     EventBus,
@@ -42,6 +44,7 @@ from .visualizer_feed import ASSUMED_DEVICE_LEAD_SECONDS, VisualizerFeed
 
 logger = logging.getLogger("connect.session")
 
+# What a request without a key gets, if it exists: only the tests make one.
 DEFAULT_SESSION_ID = "default"
 
 # How many past titles are kept per station (see SessionState's own
@@ -73,9 +76,31 @@ _RADIO_HISTORY_STATIONS = 20
 _RADIO_HISTORY_REPEAT_WINDOW = 30 * 60.0
 
 
+@dataclass
+class _RelayStart:
+    """A relay still waiting for its station's first answer, and how many
+    requests are waiting with it."""
+
+    relay: RadioRelay
+    task: asyncio.Task
+    waiters: int = 0
+
+
+class RadioStartSupersededError(HTTPException):
+    """A newer start or stop arrived while this station was connecting. An
+    HTTP error of its own, so a route that does not expect it answers with a
+    conflict rather than going on with a relay that is already stopped."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=409, detail="Another station was started or stopped meanwhile")
+
+
 class SessionState:
     def __init__(self, session_id: str):
+        # Names the session inside connect (core/session_keys.py). Not what a
+        # request is let in with, and not in the address a speaker fetches.
         self.session_id = session_id
+        self.stream_key = secrets.token_hex(16)
         # Set by /config's `username` field — shown to other sessions as
         # "in use by {display_name}" for claimed devices.
         self.display_name: str = ""
@@ -97,11 +122,16 @@ class SessionState:
         # what routes/account_settings.py files its settings under, which is
         # not the verified account above (that one prefers a server id).
         self.settings_identity: tuple[str, str, str] | None = None
+        # Where each of its devices has them, by the server type, address and
+        # user name it signed in with: a Plex server has several addresses,
+        # and what was typed can be an email address.
+        self.settings_identities: dict[tuple[str, str, str], tuple[str, str, str]] = {}
         # Navidrome's own API token for the smart playlist editor (see
         # routes/navidrome.py). Memory only, like the session itself; the
         # password it was issued for is never kept.
         self.navidrome_token: str = ""
         self.state = AppState()
+        self.songs_ahead = SongsAhead()
         # Serializes /play, /play-url, /pause, /resume, /seek, /stop for this
         # session — without it, two concurrent dispatches (e.g. rapid
         # next/next, or a click while a previous switch is still in flight)
@@ -124,16 +154,10 @@ class SessionState:
         # doesn't send one, e.g. tests) opts out of the check entirely.
         self.play_seq: int = 0
         # The same "stale response overwrites a newer one" race as play_seq
-        # above, for /config instead of /play — two concurrent /config calls
-        # for this session (a UI double-submit, a retry racing the original
-        # request) each await media.ping() (a real network round trip)
-        # before applying their result; without this, whichever ping()
-        # happens to resolve *last* wins regardless of which request was
-        # actually issued last, and the session can end up authenticated
-        # against the wrong/older server credentials. Bumped at the start of
-        # every /config call (routes/devices.py's configure()); a call whose
-        # own value no longer matches this by the time its ping() resolves
-        # has been superseded and discards its result instead of applying it.
+        # above, for /config: each call asks the media server before applying
+        # its result, and whichever answer came last would win, not the call
+        # that did. The number of the call applied last; an older one that
+        # finishes after it is discarded.
         self.config_seq: int = 0
         # Default is an unconfigured Subsonic client — overwritten by /config
         # with either a Subsonic or Jellyfin client.
@@ -190,6 +214,10 @@ class SessionState:
         # reports its own title changes (via the same _set_radio_title
         # callback) instead of a second, independent ICY watch.
         self.radio_relay: RadioRelay | None = None
+        # The one still connecting, until it becomes the one above. Whoever
+        # starts or stops a station replaces it here, which is how the
+        # request waiting for it learns that it has been overtaken.
+        self._radio_relay_start: _RelayStart | None = None
         # Polls a Chromecast/DLNA target's own reported position while
         # radio is casting to it — see core/radio_position.py's module
         # docstring for why only those two protocols, and why one tracker
@@ -557,6 +585,62 @@ class SessionState:
         await self.event_bus.broadcast(build_status_dict(self, orphaned=True))
         return True
 
+    def reusable_radio_relay(self, url: str) -> RadioRelay | None:
+        """The running relay, if it can serve a new request for `url`. One
+        that gave up on a refusal can't, except right after: the app's own
+        retries ask here too, and must not become a knock on the station each."""
+        relay = self.radio_relay
+        if relay is None or relay.url != url:
+            return None
+        if relay.refused_status is not None and relay.refusal_has_expired():
+            return None
+        return relay
+
+    @property
+    def cast_station_starting(self) -> bool:
+        """Whether a station is connecting for a speaker: /play-url holds
+        play_lock throughout, a local player's request never takes it."""
+        return self._radio_relay_start is not None and self.play_lock.locked()
+
+    def _new_radio_relay(
+        self,
+        url: str,
+        content_type: str,
+        max_bitrate_kbps: int | None,
+        preferred_format: str | None,
+    ) -> RadioRelay:
+        """A relay whose reports count only for as long as it is the
+        session's own, connecting or running."""
+
+        def is_current() -> bool:
+            start = self._radio_relay_start
+            return relay is self.radio_relay or (start is not None and relay is start.relay)
+
+        def on_title(title: str) -> None:
+            if is_current():
+                self._set_radio_title(title)
+
+        def on_stream_info(bitrate: int | None, codec: str | None) -> None:
+            if is_current():
+                self._set_radio_stream_info(bitrate, codec)
+
+        async def on_orphaned() -> bool:
+            if is_current():
+                return await self._radio_relay_orphaned()
+            await relay.stop()
+            return True
+
+        relay = RadioRelay(
+            url,
+            content_type,
+            on_title,
+            on_stream_info,
+            on_orphaned,
+            max_bitrate_kbps=max_bitrate_kbps,
+            preferred_format=preferred_format,
+        )
+        return relay
+
     async def start_radio_relay(
         self,
         url: str,
@@ -572,21 +656,38 @@ class SessionState:
         quality setting (see routes/playback.py's PlayUrlRequest). A relay already running for
         this station keeps whatever it was started with: re-deciding it
         would mean tearing the station down and reconnecting mid-listen,
-        and the setting takes effect on the next station either way."""
-        if self.radio_relay is not None and self.radio_relay.url == url:
+        and the setting takes effect on the next station either way.
+
+        Not under play_lock: /play-url calls this holding it, and a local
+        player must not wait for a cast. Instead the newest start or stop
+        wins, and a start overtaken by one raises RadioStartSupersededError."""
+        running = self.reusable_radio_relay(url)
+        if running is not None:
             self.stop_radio_metadata_watch()
-            return self.radio_relay
-        await self.stop_radio_relay()
-        relay = RadioRelay(
-            url,
-            content_type,
-            self._set_radio_title,
-            self._set_radio_stream_info,
-            self._radio_relay_orphaned,
-            max_bitrate_kbps=max_bitrate_kbps,
-            preferred_format=preferred_format,
-        )
-        await relay.start()
+            return running
+        start = self._radio_relay_start
+        if start is None or start.relay.url != url:
+            await self.stop_radio_relay()
+            relay = self._new_radio_relay(url, content_type, max_bitrate_kbps, preferred_format)
+            start = _RelayStart(relay, asyncio.create_task(relay.start()))
+            self._radio_relay_start = start
+        relay = start.relay
+        start.waiters += 1
+        try:
+            # Shielded: one request going away must not fail the others
+            # waiting for the same station.
+            await asyncio.shield(start.task)
+        except BaseException:
+            if start.waiters == 1 and self._radio_relay_start is start:
+                await self.stop_radio_relay()
+            raise
+        finally:
+            start.waiters -= 1
+        if self.radio_relay is relay:
+            return relay  # another request waiting for it was first
+        if self._radio_relay_start is not start:
+            raise RadioStartSupersededError
+        self._radio_relay_start = None
         self.radio_relay = relay
         self.last_radio_redispatch = 0.0
         # The relay reads the titles itself, so a watch left over from direct
@@ -622,6 +723,9 @@ class SessionState:
         self.radio_icy_pending_injection = None
         self.radio_icy_last_injected = None
         self.radio_icy_measured_lag = None
+        if self._radio_relay_start is not None:
+            start, self._radio_relay_start = self._radio_relay_start, None
+            await start.relay.stop()
         if self.radio_relay is not None:
             relay, self.radio_relay = self.radio_relay, None
             self.last_radio_redispatch = 0.0
@@ -631,9 +735,26 @@ class SessionState:
             await relay.stop()
 
 
+# How long a sign-in counts before its media server is asked again: a password
+# changed there ends it, without the devices that know the new one noticing.
+_RECHECK_SECONDS = 600
+
+
+@dataclass
+class _SignIn:
+    session_id: str
+    # As it was signed in with. None where nothing can be asked again.
+    media: MediaClient | None
+    checked: float
+
+
 class SessionRegistry:
     def __init__(self):
         self._sessions: dict[str, SessionState] = {}
+        # What the signed-in devices show (core/session_keys.py), and the
+        # session each opens.
+        self._keys: dict[str, _SignIn] = {}
+        self._rechecks: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
 
     async def get_or_create(self, session_id: str) -> SessionState:
@@ -651,11 +772,57 @@ class SessionRegistry:
         display_name behind a device claim) without side effects."""
         return self._sessions.get(session_id)
 
+    def let_in(self, key: str, session: SessionState, media: MediaClient | None = None) -> None:
+        self._keys[key] = _SignIn(session.session_id, media, time.monotonic())
+
+    def by_key(self, key: str) -> SessionState | None:
+        sign_in = self._keys.get(key)
+        return self._sessions.get(sign_in.session_id) if sign_in else None
+
+    def forget_key(self, key: str) -> None:
+        """One device signed out. The others of its account stay."""
+        self._keys.pop(key, None)
+
+    def recheck(self, key: str) -> None:
+        """Asks the media server now and then whether it still takes the login
+        behind `key`. In the background: whoever is asking does not wait."""
+        sign_in = self._keys.get(key)
+        now = time.monotonic()
+        if sign_in is None or sign_in.media is None or now - sign_in.checked < _RECHECK_SECONDS:
+            return
+        sign_in.checked = now
+        task = asyncio.create_task(self._ask_again(key, sign_in))
+        self._rechecks.add(task)
+        task.add_done_callback(self._rechecks.discard)
+
+    async def _ask_again(self, key: str, sign_in: _SignIn) -> None:
+        try:
+            await asyncio.to_thread(sign_in.media.ping)
+        except LoginFailed as e:
+            # Anything but a clear no says nothing about the login.
+            if e.reason == REASON_REJECTED and self._keys.get(key) is sign_in:
+                self.forget_key(key)
+                logger.info(f"[session] {sign_in.session_id}: a login is no longer valid")
+        except Exception as e:
+            logger.debug(f"[session] {sign_in.session_id}: login not checked: {e}")
+
+    def by_stream_key(self, stream_key: str) -> SessionState | None:
+        return next((s for s in self.all() if s.stream_key == stream_key), None)
+
+    def sign_out(self, session: SessionState) -> None:
+        """Nobody gets into the session any more until the next /config."""
+        session.authenticated = False
+        self._forget_keys(session.session_id)
+
+    def _forget_keys(self, session_id: str) -> None:
+        self._keys = {k: s for k, s in self._keys.items() if s.session_id != session_id}
+
     def all(self) -> list[SessionState]:
         return list(self._sessions.values())
 
     async def remove(self, session_id: str) -> SessionState | None:
         async with self._lock:
+            self._forget_keys(session_id)
             return self._sessions.pop(session_id, None)
 
 
@@ -684,33 +851,41 @@ def holder_name(holder: str | None, target_type: str, name: str) -> str | None:
     return session.display_name if session else None
 
 
+def _session_of(x_connect_session: str | None, session: str | None) -> SessionState | None:
+    key = x_connect_session or session
+    return registry.by_key(key) if key else registry.get(DEFAULT_SESSION_ID)
+
+
 async def get_session(
     x_connect_session: str | None = Header(default=None),
     session: str | None = Query(default=None),
 ) -> SessionState:
-    st = await registry.get_or_create(x_connect_session or session or DEFAULT_SESSION_ID)
-    # A guest deployment's login needs no /config of its own (core/guest.py):
-    # every session starts out on the stored API-key login, which is what
-    # makes a restart or a new browser not a login form again.
-    guest.attach(st)
-    return st
+    """For the few routes that answer before anyone is signed in. They get an
+    empty session then, which is not kept."""
+    existing = _session_of(x_connect_session, session)
+    if existing is None and guest.login() is not None:
+        # A guest deployment's login needs no /config of its own (core/guest.py):
+        # every session starts out on the stored API-key login, which is what
+        # makes a restart or a new browser not a login form again.
+        existing = await registry.get_or_create(
+            x_connect_session or session or DEFAULT_SESSION_ID
+        )
+    if existing is None:
+        return SessionState("")
+    guest.attach(existing)
+    existing.touch()
+    return existing
 
 
 async def require_authenticated_session(
     x_connect_session: str | None = Header(default=None),
     session: str | None = Query(default=None),
 ) -> SessionState:
-    """Like get_session, but 401s until /config has verified real media-server
-    credentials for this session (see SessionState.authenticated) — and,
-    unlike get_session, never creates a session just to reject it. An
-    unauthenticated caller (anyone with just the shared CONNECT_TOKEN, which
-    nginx attaches automatically — see SessionState.authenticated's comment)
-    could otherwise grow the registry unbounded by spamming arbitrary
-    X-Connect-Session values, each surviving until the idle reaper runs.
-    Use this instead of get_session for anything that reveals or controls
-    LAN devices."""
-    session_id = x_connect_session or session or DEFAULT_SESSION_ID
-    existing = registry.get(session_id)
+    """401 unless the request shows the key /config gave out for a verified
+    login. Behind nginx the token alone says nothing about who is asking (it
+    is added to every request), so this is what every route wants that is not
+    part of signing in."""
+    existing = _session_of(x_connect_session, session)
     if existing is not None and not existing.authenticated:
         # The guest login of a guest deployment counts as this session's
         # login (core/guest.py's attach(), same as get_session does).
@@ -720,7 +895,9 @@ async def require_authenticated_session(
         # ones connect has not met yet: create it here so a route behind
         # this dependency sees it authenticated, the way get_session()
         # would have. Nothing is created on a deployment without one.
-        existing = await registry.get_or_create(session_id)
+        existing = await registry.get_or_create(
+            x_connect_session or session or DEFAULT_SESSION_ID
+        )
         guest.attach(existing)
     if existing is None or not existing.authenticated:
         raise HTTPException(
@@ -729,7 +906,36 @@ async def require_authenticated_session(
             "credentials first",
         )
     existing.touch()
+    registry.recheck(x_connect_session or session or "")
     return existing
+
+
+def still_signed_in(
+    x_connect_session: str | None = Header(default=None),
+    session: str | None = Query(default=None),
+) -> Callable[[], bool]:
+    """For a connection that stays open: whether it would still be let in."""
+
+    def check() -> bool:
+        existing = _session_of(x_connect_session, session)
+        registry.recheck(x_connect_session or session or "")
+        return existing is not None and existing.authenticated
+
+    return check
+
+
+def manages_installation(session: SessionState) -> bool:
+    """Whether this session may change what everyone on this Beacon shares.
+    The desktop app belongs to the person signed in to it."""
+    return session.account_is_admin or not auth.HOSTED
+
+
+async def require_installation_admin(
+    session: SessionState = Depends(require_authenticated_session),
+) -> SessionState:
+    if not manages_installation(session):
+        raise HTTPException(status_code=403, detail="Server administrator rights required")
+    return session
 
 
 # How far the probed length may differ from the music server's own before it
@@ -900,7 +1106,7 @@ def _targets_status(session: SessionState) -> list[dict]:
     # Sonos half of supports_radio_position() depends on it (see
     # core/state.py). Empty when no station is playing, which is also when
     # the flag it feeds means nothing to anybody.
-    radio_url = radio_dispatch_url(session.session_id, st.radio_info) if st.radio_info else ""
+    radio_url = radio_dispatch_url(session.stream_key, st.radio_info) if st.radio_info else ""
     for target_type, name in list_target_pairs(st.active_delivery):
         key = f"{target_type}:{name}"
         volume, muted = st.device_volumes.get(key, (None, None))
@@ -979,6 +1185,36 @@ def _stream_info(st) -> dict:
         # from ten minutes ago forward on every status tick after it.
         "loop_lag": peak_lag(30.0),
     }
+
+
+def next_locked(session: SessionState) -> bool:
+    """With transitions on: the song after the current one is settled in the
+    mix, so it has to stay where it is in the queue (stores/playback.ts's
+    lockedNextIndex)."""
+    st = session.state
+    return (
+        st.mix is not None
+        and st.preview is None
+        # What is settled then is the picked song itself, not its next.
+        and st.mix.picked is None
+        and st.mix.next_locked(clock_position(session))
+    )
+
+
+def settled_items(session: SessionState) -> list:
+    """The song heard and the ones the mix has settled on after it (see
+    MixEngine.settled()); empty without a mix over the queue."""
+    st = session.state
+    if st.mix is None or st.preview is not None:
+        return []
+    return st.mix.settled(clock_position(session))
+
+
+def _locked_song_ids(session: SessionState) -> list[str]:
+    """The songs next_locked() holds for, which need not be the very next in
+    the queue."""
+    settled = settled_items(session)[1:] if next_locked(session) else []
+    return [item.song_id for item in settled]
 
 
 def build_status_dict(
@@ -1063,19 +1299,21 @@ def build_status_dict(
         # clock runs behind would otherwise have its clicks dropped as stale
         # until its clock caught up - Autoplay switching itself back off.
         "play_seq": session.play_seq,
-        # With transitions on: the song after the current one is settled in
-        # the mix, so clients keep it where it is (stores/playback.ts's
-        # lockedNextIndex).
-        "next_locked": st.mix is not None
-        and st.preview is None
-        and st.mix.next_locked(clock_position(session)),
+        "next_locked": next_locked(session),
+        "locked_song_ids": _locked_song_ids(session),
         # With transitions on: when the next song blends in, for clients to
         # show it coming (see MixEngine.transitions()).
-        "transitions": st.mix.transitions() if st.mix is not None and st.preview is None else [],
+        "transitions": st.mix.transitions(clock_position(session))
+        if st.mix is not None and st.preview is None
+        else [],
         # A preview over the queue (core/mix_cast.py), which the queue
         # fields above do not show - see stores/playback.ts's preview.
         "preview": st.preview.describe() if st.preview is not None else None,
         "elapsed": elapsed,
+        # Seconds until the song picked by hand fades in over current_song
+        # (core/mix_cast.py's fade_to()), else None. The queue already stands
+        # at the picked one.
+        "starts_in": st.mix.pick_starts_in(clock_position(session)) if st.mix is not None else None,
         "ended": st.track_ended,
         # See AppState.song_starts.
         "song_starts": st.song_starts,
@@ -1138,6 +1376,9 @@ async def mark_interrupted(session: SessionState) -> None:
     """
     st = session.state
     position = clock_position(session)
+    if st.stopped_at is not None and st.stopped_at[0] == st.clock.play_generation:
+        # Noticed only now: the clock ran on in silence meanwhile.
+        position = min(position, st.stopped_at[1])
     st.is_streaming = False
     st.clock.pause(position)
     if st.mix is not None:
@@ -1345,11 +1586,11 @@ def current_stream_dispatch(session: SessionState) -> tuple[str, str]:
     st = session.state
     if st.radio_info:
         return (
-            radio_dispatch_url(session.session_id, st.radio_info),
+            radio_dispatch_url(session.stream_key, st.radio_info),
             radio_content_type(st.radio_info),
         )
     content_type = st.current_output_format.content_type
-    return stream_url(session.session_id, content_type), content_type
+    return stream_url(session.stream_key, content_type), content_type
 
 
 def _current_track_play_args(
@@ -1403,7 +1644,7 @@ def is_this_sessions_stream(session: SessionState, uri: str) -> bool:
     rather than rebuilding it from the session's current format — which can
     have moved on, or not be set yet, since the dispatch. And on the default
     address: the device was handed the one in its own network."""
-    return strip_stream_extension(on_default_address(uri)) == stream_url(session.session_id)
+    return strip_stream_extension(on_default_address(uri)) == stream_url(session.stream_key)
 
 
 def is_this_sessions_station(session: SessionState, uri: str) -> bool:
@@ -1412,7 +1653,7 @@ def is_this_sessions_station(session: SessionState, uri: str) -> bool:
     the device directly (core/state.py's radio_dispatch_url()). Compared
     whole, unlike a /stream URL: a station URL ending in a format extension
     of its own is not ours to trim off."""
-    dispatched = radio_dispatch_url(session.session_id, session.state.radio_info)
+    dispatched = radio_dispatch_url(session.stream_key, session.state.radio_info)
     return on_default_address(uri) == on_default_address(dispatched)
 
 

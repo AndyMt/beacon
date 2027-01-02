@@ -42,6 +42,9 @@ class BaseDelivery(ABC):
     # AirPlayDelivery.get_position()). Both are better than a constant,
     # which is all this flag claims.
     SUPPORTS_POSITION: bool = False
+    # How coarse get_position() is, in seconds: 1.0 where the protocol only
+    # tells whole ones, cut off rather than rounded.
+    POSITION_STEP: float = 0.0
 
     # The address this target fetches /stream from, as play() last resolved
     # it - how the stream diagnostics tell apart the connections of several
@@ -190,6 +193,12 @@ class BaseDelivery(ABC):
         """Return the device's current volume (0-100), or None if the
         protocol doesn't expose one."""
         return None
+
+    async def has_stopped(self) -> bool:
+        """Whether the device says it has stopped, as opposed to playing,
+        pausing or buffering. False where it cannot say. A stopped one
+        reports 0:00 as its position, which looks like a rewind."""
+        return False
 
     async def describe_transport(self) -> str | None:
         """A one-line account of the device's own playback state, for the

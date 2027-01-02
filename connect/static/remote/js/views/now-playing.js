@@ -8,6 +8,8 @@ import { setArt } from '../art.js';
 import { paintRange } from '../range.js';
 import { createWaveform } from '../waveform.js';
 import { setFavorite } from '../favorite.js';
+import { openActionSheet } from '../sheet.js';
+import { currentSongActions } from '../song-actions.js';
 import { t } from '../i18n.js';
 
 // How long the slider keeps its own value after a change, ignoring what
@@ -19,12 +21,28 @@ const VOLUME_SETTLE_MS = 2500;
 // phone asks again after this rather than sitting on its first answer.
 const LYRICS_RETRY_MS = 1200;
 const LYRICS_MAX_RETRIES = 15;
+// How far the lyrics run on by themselves without news of the position:
+// past this, playback has stalled rather than moved on.
+const LYRICS_RUN_ON_SECONDS = 2;
+// A new snapshot can be a little behind that. A sung word stays lit then.
+const LYRICS_JITTER_SECONDS = 0.5;
 
 function formatTime(seconds) {
   if (!Number.isFinite(seconds)) return '0:00';
   const m = Math.floor(seconds / 60);
   const s = Math.floor(seconds % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/** A line in a span per timed piece, or null where it has no word times. */
+function wordSpans({ text, words }) {
+  if (!words?.length) return null;
+  return words.map(({ from }, i) => {
+    const span = document.createElement('span');
+    span.className = 'np-lyric__word';
+    span.textContent = text.slice(i ? from : 0, words[i + 1]?.from);
+    return span;
+  });
 }
 
 // The live readout is the one time in this UI that runs past an hour - a
@@ -78,10 +96,14 @@ export function renderNowPlaying(root) {
             <div class="song-title" id="np-title">${t('nowPlaying.nothing')}</div>
             <div class="song-artist" id="np-artist"></div>
             <div class="song-album" id="np-album"></div>
-            <!-- Out of the flow and mirrored by the padding on the left, so the
-                 text stays centred - the app's NowPlayingTrackPanels.vue. -->
+            <!-- Out of the flow, one on either side, so the text
+                 stays centred - the app's NowPlayingTrackPanels.vue. -->
             <button id="np-favorite" class="now-playing__favorite hidden" aria-label="${t('favorite.add')}">
               <i class="mdi mdi-heart-outline"></i>
+            </button>
+            <button id="np-more" class="now-playing__more hidden" title="${t('action.more')}"
+                    aria-label="${t('action.more')}">
+              <i class="mdi mdi-dots-vertical"></i>
             </button>
           </div>
         </div>
@@ -107,6 +129,11 @@ export function renderNowPlaying(root) {
             <button id="np-repeat"><i class="mdi mdi-repeat"></i></button>
             <button id="np-cast" title="${t('nowPlaying.playOn')}"><i class="mdi mdi-cast"></i></button>
           </div>
+        </div>
+        <!-- The app's FadeStatus.vue: which picked song fades in, and when. -->
+        <div class="fade-status hidden" id="np-fade">
+          <span class="fade-status__label" id="np-fade-label"></span>
+          <button class="fade-status__start" id="np-fade-start">${t('nowPlaying.startNow')}</button>
         </div>
         <!-- Below the transport buttons, elapsed and total either side of the
              bar - the same order and the same row MobileTransportControls.vue
@@ -176,6 +203,8 @@ export function renderNowPlaying(root) {
   const title = root.querySelector('#np-title');
   const artist = root.querySelector('#np-artist');
   const album = root.querySelector('#np-album');
+  const fadeRow = root.querySelector('#np-fade');
+  const fadeLabel = root.querySelector('#np-fade-label');
   const seekRow = root.querySelector('#np-seek-row');
   const liveRow = root.querySelector('#np-live-row');
   const liveBuffering = root.querySelector('#np-live-buffering');
@@ -191,6 +220,7 @@ export function renderNowPlaying(root) {
   const repeatBtn = root.querySelector('#np-repeat');
   const autoplayBtn = root.querySelector('#np-autoplay');
   const favoriteBtn = root.querySelector('#np-favorite');
+  const moreBtn = root.querySelector('#np-more');
   // The artist's name leads to their page, as on the app's Now Playing;
   // radio and a song without an artist id leave it plain text.
   artist.addEventListener('click', () => {
@@ -211,6 +241,11 @@ export function renderNowPlaying(root) {
     setFavorite(song, !song.starred).catch(() => {
       window.dispatchEvent(new CustomEvent('beacon-remote-command-failed'));
     });
+  });
+  // For the song it was opened on, also when the next one starts meanwhile.
+  moreBtn.addEventListener('click', () => {
+    const song = state.snapshot.current_song;
+    if (song) openActionSheet(currentSongActions(song), { title: song.title });
   });
   const muteBtn = root.querySelector('#np-mute');
   const volume = root.querySelector('#np-volume');
@@ -272,6 +307,17 @@ export function renderNowPlaying(root) {
   let lyricsActiveIndex = -1;
   let lyricElements = [];
   let lyricsRetryTimer = null;
+  // The app's key for its lyrics as last seen: it changes with another match
+  // or a corrected timing. An older app sends none.
+  let lyricsKeySeen = null;
+  // The spans of each line that has word times, null for the others.
+  let lyricWords = [];
+  // Every line being sung, and how many of its words have been.
+  let lyricsSungLines = [];
+  let lyricWordsSung = [];
+  let lyricWordsAt = 0;
+  let lyricFrame = null;
+  let lyricAnchor = { snapshot: null, at: 0 };
 
   /** The artist photo once it arrives, the blurred cover until then (or
    * where the artist has none) - the app's own two backdrops. */
@@ -325,14 +371,22 @@ export function renderNowPlaying(root) {
     setArtworkVisible();
     lyricsBtn.classList.toggle('active', lyricsOpen);
     if (!lyricsOpen) {
+      cancelAnimationFrame(lyricFrame);
       lyricsPaused = false;
       lyricsResume.classList.add('hidden');
       return;
     }
     const songId = state.snapshot.current_song?.id ?? null;
     if (!songId) return;
-    if (!lyricsState && !lyricsLoading) loadLyrics(songId);
+    // Also where the app was still looking and nothing asks again by itself:
+    // the retries are used up, or ran out while this was closed.
+    const unanswered = !lyricsState || lyricsState.loading;
+    if (unanswered && !lyricsLoading && !lyricsRetryTimer) {
+      lyricsRetries = 0;
+      loadLyrics(songId);
+    }
     else {
+      refreshLyrics(state.snapshot);
       renderLyrics();
       updateLyricsPosition(state.snapshot, true);
     }
@@ -345,13 +399,47 @@ export function renderNowPlaying(root) {
     lyricsState = null;
     lyricsLoading = false;
     lyricsRetries = 0;
+    lyricsKeySeen = null;
     lyricsPaused = false;
     lyricsActiveIndex = -1;
     lyricElements = [];
+    lyricWords = [];
+    lyricsSungLines = [];
     lyricsScroll.innerHTML = '';
     lyricsCredits.textContent = '';
     lyricsScroll.scrollTop = 0;
     lyricsResume.classList.add('hidden');
+  }
+
+  /** Asks again where the app shows other lyrics for the song by now. What is
+   * here stays until the answer comes. */
+  function refreshLyrics(snapshot) {
+    const key = snapshot.lyrics_key;
+    if (!lyricsOpen || !key || key === lyricsKeySeen) return;
+    if (!lyricsState) return;
+    // A snapshot is behind the answer at times: each key counts once.
+    lyricsKeySeen = key;
+    const songId = lyricsForSongId;
+    if (key === lyricsState.key || snapshot.current_song?.id !== songId) return;
+    if (lyricsState.loading) {
+      // The app has found them: no need to wait for the next retry, if any.
+      clearTimeout(lyricsRetryTimer);
+      lyricsRetryTimer = null;
+      lyricsRetries = 0;
+      loadLyrics(songId);
+      return;
+    }
+    fetchLyrics(songId)
+      .then((answer) => {
+        if (lyricsForSongId !== songId || key !== lyricsKeySeen || !answer?.lines?.length) return;
+        lyricsState = answer;
+        const scrolledTo = lyricsScroll.scrollTop;
+        renderLyrics();
+        if (lyricsPaused) lyricsScroll.scrollTop = scrolledTo;
+      })
+      .catch(() => {
+        // The lyrics already here are better than none.
+      });
   }
 
   function loadLyrics(songId) {
@@ -371,6 +459,7 @@ export function renderNowPlaying(root) {
         if (answer?.loading && lyricsRetries < LYRICS_MAX_RETRIES) {
           lyricsRetries += 1;
           lyricsRetryTimer = setTimeout(() => {
+            lyricsRetryTimer = null;
             if (lyricsOpen && lyricsForSongId === songId) loadLyrics(songId);
           }, LYRICS_RETRY_MS);
         } else {
@@ -388,6 +477,7 @@ export function renderNowPlaying(root) {
   function renderLyrics() {
     lyricsScroll.innerHTML = '';
     lyricElements = [];
+    lyricWords = [];
     if (!lyricsOpen) return;
     lyricsCredits.textContent = '';
 
@@ -424,7 +514,10 @@ export function renderNowPlaying(root) {
       lines.forEach((line) => {
         const element = document.createElement('div');
         element.className = 'np-lyric';
-        element.textContent = line.text || '♪';
+        const words = line.text ? wordSpans(line) : null;
+        if (words) element.append(...words);
+        else element.textContent = line.text || '♪';
+        lyricWords.push(words);
         element.addEventListener('click', () => {
           lyricsPaused = false;
           lyricsResume.classList.add('hidden');
@@ -443,32 +536,120 @@ export function renderNowPlaying(root) {
     updateLyricsPosition(state.snapshot, true);
   }
 
-  function activeLyricIndex(position, offset) {
+  /** The last line that has begun. One sung in the background does not take
+   * over from the line it accompanies. */
+  function activeLyricIndex(at) {
     let index = -1;
     for (let i = 0; i < lyricElements.length; i++) {
-      if ((lyricsState.lines[i]?.time ?? 0) > position - offset) break;
-      index = i;
+      const line = lyricsState.lines[i];
+      if ((line?.time ?? 0) > at) break;
+      if (!line?.backing) index = i;
     }
     return index;
   }
 
+  /** The active line, and those not over yet or sung in its background. */
+  function sungLyricLines(at, active) {
+    return lyricElements.flatMap((_, i) => {
+      const { time = 0, ends = 0 } = lyricsState.lines[i] ?? {};
+      return i === active || (time <= at && ends > at) ? [i] : [];
+    });
+  }
+
   function scrollToActiveLyric() {
     const element = lyricElements[lyricsActiveIndex];
-    if (!element) return;
+    if (!element) {
+      // Back before the first line, as when the song starts over.
+      lyricsScroll.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     const top = element.offsetTop - lyricsScroll.clientHeight / 2 + element.clientHeight / 2;
     lyricsScroll.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
   }
 
   function updateLyricsPosition(snapshot, force = false) {
+    anchorLyrics(snapshot);
     if (!lyricsOpen || !lyricsState?.synced || !lyricElements.length) return;
-    const index = activeLyricIndex(snapshot.position || 0, lyricsState.offset ?? 0);
-    if (!force && index === lyricsActiveIndex) return;
+    const at = (snapshot.position || 0) - (lyricsState.offset ?? 0);
+    const index = activeLyricIndex(at);
+    const sungLines = sungLyricLines(at, index);
+    const moved = force || index !== lyricsActiveIndex;
+    if (!moved && sungLines.join() === lyricsSungLines.join()) {
+      followWords();
+      return;
+    }
+    const before = new Map(
+      force ? [] : lyricsSungLines.map((line, i) => [line, lyricWordsSung[i]]),
+    );
     lyricsActiveIndex = index;
-    lyricElements.forEach((element, at) => {
-      element.classList.toggle('np-lyric--active', at === index);
-      element.classList.toggle('np-lyric--past', at < index);
+    lyricsSungLines = sungLines;
+    startWords(before);
+    lyricElements.forEach((element, i) => {
+      const line = lyricsState.lines[i];
+      const sung = sungLines.includes(i);
+      element.classList.toggle('np-lyric--active', sung);
+      element.classList.toggle('np-lyric--backing', sung && Boolean(line?.backing));
+      element.classList.toggle('np-lyric--past', !sung && (line?.time ?? 0) <= at);
     });
-    if (!lyricsPaused) scrollToActiveLyric();
+    if (moved && !lyricsPaused) scrollToActiveLyric();
+  }
+
+  /** Notes when a snapshot came, for lyricPosition(). */
+  function anchorLyrics(snapshot) {
+    const before = lyricAnchor.snapshot;
+    if (before === snapshot) return;
+    const stalled = snapshot.playing && before?.playing && before.position === snapshot.position;
+    lyricAnchor = { snapshot, at: stalled ? lyricAnchor.at : performance.now() };
+  }
+
+  /** The position as it runs on between two snapshots. */
+  function lyricPosition() {
+    const { position, playing } = state.snapshot;
+    const passed = playing ? (performance.now() - lyricAnchor.at) / 1000 : 0;
+    return (position || 0) + Math.min(passed, LYRICS_RUN_ON_SECONDS) - (lyricsState.offset ?? 0);
+  }
+
+  /** Lights the words of the lines being sung up to where the song is;
+   * `before` has how far the lines got that were sung already. */
+  function startWords(before) {
+    lyricWordsSung = lyricsSungLines.map((line) => before.get(line) ?? 0);
+    for (const line of lyricsSungLines) {
+      if (before.has(line)) continue;
+      for (const word of lyricWords[line] ?? []) word.classList.remove('np-lyric__word--sung');
+    }
+    followWords();
+  }
+
+  /** The same from one frame to the next, for as long as there are words of
+   * those lines to come. */
+  function followWords() {
+    cancelAnimationFrame(lyricFrame);
+    lyricFrame = null;
+    if (!lyricsOpen || !lyricsSungLines.some((line) => lyricWords[line])) return;
+    const at = lyricPosition();
+    const sung = lyricsSungLines.map((line) => {
+      const spans = lyricWords[line] ?? [];
+      const ahead = spans.findIndex((_, i) => lyricsState.lines[line].words[i].time > at);
+      return ahead < 0 ? spans.length : ahead;
+    });
+    const back = sung.some((count, i) => count < lyricWordsSung[i]);
+    if (back && lyricWordsAt - at < LYRICS_JITTER_SECONDS) return keepFollowing();
+    lyricWordsAt = at;
+    lyricsSungLines.forEach((line, i) => {
+      const from = Math.min(sung[i], lyricWordsSung[i]);
+      const to = Math.max(sung[i], lyricWordsSung[i]);
+      for (let k = from; k < to; k++) {
+        lyricWords[line][k].classList.toggle('np-lyric__word--sung', k < sung[i]);
+      }
+    });
+    lyricWordsSung = sung;
+    if (lyricsSungLines.some((line, i) => sung[i] < (lyricWords[line]?.length ?? 0))) {
+      keepFollowing();
+    }
+  }
+
+  function keepFollowing() {
+    if (state.snapshot.playing) lyricFrame = requestAnimationFrame(followWords);
   }
 
   function onSongChanged(songId, isRadio) {
@@ -605,7 +786,11 @@ export function renderNowPlaying(root) {
     artist.classList.toggle('song-artist--link', !!song?.artist_id);
     album.textContent = song?.album || '';
     album.classList.toggle('song-album--link', !!song?.album_id);
-    favoriteBtn.classList.toggle('hidden', !song || !snapshot.favorites_supported);
+    moreBtn.classList.toggle('hidden', !song || song.in_library === false);
+    favoriteBtn.classList.toggle(
+      'hidden',
+      !song || song.in_library === false || !snapshot.favorites_supported,
+    );
     favoriteBtn.classList.toggle('active', !!song?.starred);
     favoriteBtn.querySelector('i').className = song?.starred ? 'mdi mdi-heart' : 'mdi mdi-heart-outline';
     favoriteBtn.setAttribute('aria-label', t(song?.starred ? 'favorite.remove' : 'favorite.add'));
@@ -648,6 +833,15 @@ export function renderNowPlaying(root) {
         ? t('nowPlaying.playingOn', { names: casting.map((target) => target.name).join(', ') })
         : t('nowPlaying.playOn');
 
+    const fading = snapshot.fading_in;
+    fadeRow.classList.toggle('hidden', !fading);
+    if (fading) {
+      fadeLabel.textContent = t('nowPlaying.fadesIn', {
+        title: fading.title,
+        seconds: Math.ceil(fading.starts_in),
+      });
+    }
+
     seekRow.classList.toggle('hidden', isRadio);
     liveRow.classList.toggle('hidden', !isRadio);
     if (isRadio) {
@@ -664,18 +858,19 @@ export function renderNowPlaying(root) {
       liveReadout.classList.toggle('live-readout--off-air', !snapshot.playing);
       liveDot.classList.toggle('live-dot--on-air', !!snapshot.playing);
       liveTime.textContent = formatLiveTime(position);
-      void waveform.load(null, snapshot.session_id);
+      void waveform.load(null);
     } else {
       // Peaks are keyed on the track, so this is a no-op on every snapshot
       // but the first of a new one.
-      void waveform.load(song?.id ?? null, snapshot.session_id);
-      waveform.setDisabled(!song);
+      void waveform.load(song?.id ?? null);
+      waveform.setDisabled(!song || !!fading);
       if (!waveform.dragging) {
         waveform.setProgress(snapshot.position || 0, snapshot.duration || 0);
         elapsedLabel.textContent = formatTime(snapshot.position || 0);
       }
       durationLabel.textContent = formatTime(snapshot.duration || 0);
     }
+    refreshLyrics(snapshot);
     updateLyricsPosition(snapshot);
     // The value this snapshot would put on the slider — read before the
     // hold below, so a snapshot that already agrees with what was sent
@@ -713,6 +908,9 @@ export function renderNowPlaying(root) {
 
   castBtn.addEventListener('click', () => void openDevicePicker());
   playBtn.addEventListener('click', () => fireCommand('toggle-play'));
+  root
+    .querySelector('#np-fade-start')
+    .addEventListener('click', () => fireCommand('start-picked-now'));
   prevBtn.addEventListener('click', () => fireCommand('previous'));
   nextBtn.addEventListener('click', () => fireCommand('next'));
   shuffleBtn.addEventListener('click', () => fireCommand('shuffle'));
@@ -748,6 +946,7 @@ export function renderNowPlaying(root) {
     currentSongId = null;
     lyricsForSongId = null;
     clearTimeout(lyricsRetryTimer);
+    cancelAnimationFrame(lyricFrame);
     clearTimeout(backdropRetryTimer);
     clearInterval(lightsTimer);
     toolbar.remove();

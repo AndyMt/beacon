@@ -28,7 +28,7 @@ def wrong_token():
 
 
 def test_stream_head_is_open(unauthed):
-    assert unauthed.head("/stream").status_code == 200
+    assert unauthed.head("/stream").status_code == 204
 
 
 def test_stream_get_is_open(unauthed):
@@ -84,7 +84,7 @@ def test_devices_correct_token_accepted(client):
 # ── Correct token via ?token= query param ─────────────────────────────────────
 
 
-def test_status_token_query_param_accepted():
+def test_status_token_query_param_accepted(default_session):
     with TestClient(app) as c:
         assert c.get(f"/status?token={auth.TOKEN}").status_code == 200
 
@@ -195,3 +195,28 @@ def test_resolve_token_still_returns_a_fresh_token_when_persisting_fails(tmp_pat
 
     assert len(token) == 64
     assert not unwritable.exists()
+
+
+# ── Other web pages, behind an nginx that adds the token for everybody ───────
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        ({}, 200),
+        ({"Origin": "http://testserver"}, 200),
+        ({"Origin": "https://beacon.example", "X-Forwarded-Host": "beacon.example"}, 200),
+        ({"Origin": "https://beacon.example", "Sec-Fetch-Site": "same-origin"}, 200),
+        ({"Origin": "null"}, 403),
+        ({"Origin": "https://evil.example"}, 403),
+        ({"Origin": "http://testserver:8080", "Sec-Fetch-Site": "same-site"}, 403),
+        ({"Sec-Fetch-Site": "cross-site"}, 403),
+    ],
+)
+def test_another_page_cannot_use_the_token_nginx_adds(client, monkeypatch, headers, status):
+    monkeypatch.setattr(auth, "HOSTED", True)
+    assert client.post("/remote/disable", headers=headers).status_code == status
+
+
+def test_the_desktop_app_has_no_origin_of_its_own(client):
+    assert client.post("/remote/disable", headers={"Origin": "null"}).status_code == 200

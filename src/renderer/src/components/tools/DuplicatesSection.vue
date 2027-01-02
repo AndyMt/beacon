@@ -1,199 +1,150 @@
 <template>
   <section class="dupes">
-    <h2 class="section-title">{{ $t('tools.duplicates.title') }}</h2>
-    <p class="text-body-medium text-medium-emphasis dupes__intro">
-      {{ $t('tools.duplicates.intro') }}
-    </p>
+    <tool-progress
+      v-if="search?.running"
+      :title="$t('tools.duplicates.searching')"
+      :line="phaseText"
+      :percent="search.total ? searchProgress : null"
+    >
+      <v-btn
+        variant="tonal"
+        rounded="pill"
+        prepend-icon="mdi-stop"
+        :disabled="busy"
+        @click="stopSearch"
+      >
+        {{ $t('tools.duplicates.stop') }}
+      </v-btn>
+    </tool-progress>
 
-    <div v-if="search?.running" class="beacon-panel dupes__search">
-      <h3 class="eyebrow-label panel-title">{{ $t('tools.duplicates.searching') }}</h3>
-      <v-progress-linear
-        :model-value="searchProgress"
-        :indeterminate="!search.total"
+    <tool-head v-else :text="$t('tools.duplicates.intro')">
+      <template #status>
+        <p class="text-body-small text-medium-emphasis">
+          {{ [lastSearch, scopeText].filter(Boolean).join(' · ') }}
+        </p>
+        <p v-if="list?.hidden" class="text-body-small text-warning">
+          {{ $t('tools.duplicates.hidden') }}
+        </p>
+        <p v-if="waiting" class="text-body-small text-medium-emphasis">{{ waiting }}</p>
+        <p v-if="search?.error" class="text-body-small text-error">
+          {{ $t('tools.duplicates.searchError', { error: search.error }) }}
+        </p>
+      </template>
+      <!-- Filled only while there is nothing yet to decide on. -->
+      <v-btn
         color="primary"
-        height="6"
-        rounded
-      />
-      <p class="text-body-medium dupes__progress">{{ phaseText }}</p>
-      <div class="dupes__actions">
-        <v-btn
-          variant="text"
-          rounded="pill"
-          prepend-icon="mdi-stop"
-          :disabled="busy"
-          @click="stopSearch"
-        >
-          {{ $t('tools.duplicates.stop') }}
-        </v-btn>
-      </div>
-    </div>
-
-    <div v-else class="beacon-panel dupes__search">
-      <p class="text-body-small text-medium-emphasis">{{ lastSearch }}</p>
-      <p v-if="scopeText" class="text-body-small text-medium-emphasis">{{ scopeText }}</p>
-      <p v-if="waiting" class="text-body-small text-medium-emphasis">{{ waiting }}</p>
-      <p v-if="search?.error" class="text-body-small text-error">
-        {{ $t('tools.duplicates.searchError', { error: search.error }) }}
-      </p>
+        :variant="list?.total ? 'tonal' : 'flat'"
+        rounded="pill"
+        prepend-icon="mdi-magnify"
+        :disabled="!search || (libraries.length > 1 && !picked.length)"
+        :loading="busy"
+        @click="startSearch"
+      >
+        {{ $t(list?.searchedAt ? 'tools.duplicates.searchAgain' : 'tools.duplicates.search') }}
+      </v-btn>
       <!-- A copy in a second library is often there on purpose: libraries
          - are how songs are given to some accounts and not others. -->
-      <div v-if="libraries.length > 1" class="dupes__scope">
-        <v-select
-          v-model="picked"
-          :items="libraryChoices"
-          :label="$t('tools.duplicates.libraries')"
-          multiple
-          chips
-          closable-chips
+      <template v-if="libraries.length > 1" #options>
+        <div class="dupes__scope">
+          <v-select
+            v-model="picked"
+            :items="libraryChoices"
+            :label="$t('tools.duplicates.libraries')"
+            multiple
+            chips
+            closable-chips
+            density="compact"
+            variant="solo-filled"
+            hide-details
+            class="dupes__libraries"
+          />
+        </div>
+      </template>
+    </tool-head>
+
+    <template v-if="list && showList">
+      <div v-if="list.total || filtered" class="library-filter">
+        <v-text-field
+          v-model="words"
+          :placeholder="$t('tools.duplicates.filter')"
+          :aria-label="$t('tools.duplicates.filter')"
+          prepend-inner-icon="mdi-magnify"
           density="compact"
-          variant="outlined"
-          hide-details
-          class="dupes__libraries"
-        />
-        <v-switch
-          v-if="picked.length > 1"
-          v-model="within"
-          :label="$t('tools.duplicates.within')"
-          color="primary"
-          density="compact"
-          hide-details
-        />
-      </div>
-      <div class="dupes__actions">
-        <v-btn
-          color="primary"
-          variant="flat"
+          variant="solo-filled"
           rounded="pill"
-          prepend-icon="mdi-content-duplicate"
-          :disabled="!search || (libraries.length > 1 && !picked.length)"
-          :loading="busy"
-          @click="startSearch"
-        >
-          {{ $t(list?.searchedAt ? 'tools.duplicates.searchAgain' : 'tools.duplicates.search') }}
-        </v-btn>
-      </div>
-    </div>
-
-    <div v-if="showList" class="dupes__filters">
-      <segmented-control
-        v-model="kind"
-        :options="kinds"
-        :label="$t('tools.duplicates.kind')"
-        dense
-      />
-      <v-select
-        v-if="libraries.length > 1"
-        v-model="library"
-        :items="libraryFilter"
-        :label="$t('tools.missing.library')"
-        density="compact"
-        variant="outlined"
-        hide-details
-        class="dupes__words"
-      />
-      <v-text-field
-        v-model="words"
-        :label="$t('tools.duplicates.filter')"
-        prepend-inner-icon="mdi-magnify"
-        density="compact"
-        variant="outlined"
-        hide-details
-        clearable
-        class="dupes__words"
-      />
-    </div>
-
-    <!-- The groups: beside the controls when the page has room for both
-     - (ToolsView.vue), so the filter stays in view while they scroll. -->
-    <Teleport :to="outputTo || 'body'" :disabled="!outputTo" defer>
-      <div v-if="list && showList" class="dupes__output">
-        <h3 v-if="outputTo" class="eyebrow-label panel-title">
-          {{ $t('tools.duplicates.title') }}
-        </h3>
-        <div class="dupes__total">
+          flat
+          hide-details
+          clearable
+          class="library-search dupes__words"
+        />
+        <segmented-control
+          v-model="kind"
+          :options="kinds"
+          :label="$t('tools.duplicates.kind')"
+          dense
+          class="dupes__kinds"
+        />
+        <v-select
+          v-if="libraries.length > 1"
+          v-model="library"
+          :items="libraryFilter"
+          :aria-label="$t('tools.missing.library')"
+          prepend-inner-icon="mdi-folder-music-outline"
+          density="compact"
+          variant="solo-filled"
+          rounded="pill"
+          flat
+          hide-details
+          class="library-search"
+        />
+        <div class="library-controls">
           <span class="text-body-small text-medium-emphasis">
             {{ $t('tools.duplicates.groups', { n: number(list.total) }, list.total) }}
           </span>
           <v-btn
-            v-if="list.apart"
-            variant="text"
-            size="small"
-            :loading="forgetting"
-            :disabled="acting || !!search?.running"
-            class="dupes__forget-apart"
-            @click="forgetApart"
+            v-if="list.total && !accepting"
+            color="primary"
+            variant="flat"
+            rounded="pill"
+            prepend-icon="mdi-check-all"
+            :disabled="acting"
+            :loading="counting"
+            @click="acceptAll"
           >
-            {{ $t('tools.duplicates.forgetApart') }}
+            {{ $t('tools.duplicates.acceptAll') }}
           </v-btn>
         </div>
-        <div v-if="accepting" class="beacon-panel dupes__accepting">
-          <v-progress-linear
-            :model-value="accepting.total ? (accepting.done / accepting.total) * 100 : 0"
-            :indeterminate="!accepting.total"
-            color="primary"
-            height="6"
-            rounded
-          />
-          <div class="dupes__accepting-row">
-            <span class="text-body-medium dupes__progress">
-              {{
-                $t('tools.duplicates.acceptAllProgress', {
-                  done: number(accepting.done),
-                  total: number(accepting.total),
-                })
-              }}
-            </span>
-            <v-btn
-              variant="text"
-              rounded="pill"
-              prepend-icon="mdi-stop"
-              :disabled="accepting.stopping"
-              @click="accepting.stopping = true"
-            >
-              {{ $t('tools.duplicates.acceptAllStop') }}
-            </v-btn>
-          </div>
-        </div>
+      </div>
+
+      <tool-progress
+        v-if="accepting"
+        :title="$t('tools.duplicates.acceptAll')"
+        :line="
+          $t('tools.duplicates.acceptAllProgress', {
+            done: number(accepting.done),
+            total: number(accepting.total),
+          })
+        "
+        :percent="accepting.total ? (accepting.done / accepting.total) * 100 : null"
+      >
         <v-btn
-          v-else-if="list.total > 0"
           variant="tonal"
           rounded="pill"
-          prepend-icon="mdi-check-all"
-          :disabled="acting || !!search?.running"
-          class="dupes__accept-all"
-          @click="confirmingAll = true"
+          prepend-icon="mdi-stop"
+          :disabled="accepting.stopping"
+          @click="stopAccepting"
         >
-          {{ $t('tools.duplicates.acceptAll') }}
+          {{ $t('tools.duplicates.acceptAllStop') }}
         </v-btn>
-        <v-dialog v-model="confirmingAll" max-width="440">
-          <v-card class="beacon-dialog">
-            <v-card-title>{{ $t('tools.duplicates.acceptAllTitle') }}</v-card-title>
-            <v-card-text>
-              <p>
-                {{ $t('tools.duplicates.acceptAllText', { n: number(list.total) }, list.total) }}
-              </p>
-              <p v-if="libraries.length > 1" class="dupes__accept-reach">
-                {{ $t('tools.duplicates.acceptAllReach') }}
-              </p>
-            </v-card-text>
-            <v-card-actions>
-              <v-spacer />
-              <v-btn variant="text" @click="confirmingAll = false">
-                {{ $t('common.cancel') }}
-              </v-btn>
-              <v-btn color="primary" variant="flat" @click="acceptAll">
-                {{ $t('tools.duplicates.acceptAll') }}
-              </v-btn>
-            </v-card-actions>
-          </v-card>
-        </v-dialog>
+      </tool-progress>
 
+      <div v-show="list.total">
         <!-- Cards side by side as far as the width allows, a row at a
-         - time. Past GROUP_VIRTUALIZE_THRESHOLD only the rows in view are
-         - mounted, as in AlbumsView.vue: covers and all, a few thousand
-         - groups otherwise freeze the page. paddingTop, not a margin, is
-         - the gap between rows: it lies inside the box the scroller
-         - measures. -->
+       - time. Past GROUP_VIRTUALIZE_THRESHOLD only the rows in view are
+       - mounted, as in AlbumsView.vue: covers and all, a few thousand
+       - groups otherwise freeze the page. paddingTop, not a margin, is
+       - the gap between rows: it lies inside the box the scroller
+       - measures. -->
         <div ref="groups" class="dupes__groups">
           <template v-if="!virtualize">
             <div
@@ -225,19 +176,42 @@
         </div>
         <infinite-scroll-trigger :disabled="!hasMore || loadingMore" @trigger="loadMore" />
       </div>
-    </Teleport>
+      <empty-state
+        v-if="!list.total"
+        :icon="filtered ? 'mdi-magnify' : 'mdi-check-circle-outline'"
+        :title="$t(filtered ? 'tools.duplicates.noHits' : 'tools.duplicates.none')"
+      />
+      <v-btn
+        v-if="list.apart"
+        variant="text"
+        rounded="pill"
+        prepend-icon="mdi-restore"
+        :loading="forgetting"
+        :disabled="acting"
+        class="dupes__forget-apart"
+        @click="forgetApart"
+      >
+        {{ $t('tools.duplicates.forgetApart') }}
+      </v-btn>
+    </template>
+    <ask-dialog ref="ask" />
     <song-context-menu v-if="menuSong" ref="songMenu" :song="menuSong" />
   </section>
 </template>
 
 <script lang="ts">
+import AskDialog from '@/components/AskDialog.vue'
+import EmptyState from '@/components/EmptyState.vue'
 import SegmentedControl, { type SegmentedOption } from '@/components/SegmentedControl.vue'
 import InfiniteScrollTrigger from '@/components/InfiniteScrollTrigger.vue'
 import DuplicateGroupCard from './DuplicateGroupCard.vue'
+import ToolHead from './ToolHead.vue'
+import ToolProgress from './ToolProgress.vue'
 import SongContextMenu from '@/components/library/SongContextMenu.vue'
 import type { Song } from '@/types/library'
 import { useLibraryStore } from '@/stores/library'
 import { usePlaybackStore } from '@/stores/playback'
+import { isCalledOff, useTurnsStore } from '@/stores/turns'
 import { previewHeardByGuests } from '@/services/playback/previewAvailability'
 import {
   forgetDuplicatesApart,
@@ -256,6 +230,7 @@ import {
   type DuplicateSearch,
   type OwnLibrary,
 } from '@/services/connect/ownLibrary'
+import { isOutcomeUnknown } from '@/services/connect/patiently'
 import { formatTimestamp } from '@/services/library/songFormat'
 import { formatNumber } from '@/services/library/statsFormat'
 
@@ -265,6 +240,8 @@ const FILTER_DELAY_MS = 300
 // A card's least width; as many as fit sit side by side.
 const CARD_MIN_WIDTH = 620
 const CARD_GAP = 12
+// The surest first.
+const KINDS: readonly DuplicateKind[] = ['exact', 'audio', 'tags', 'sound']
 // Rows the scroller mounts before it has measured them: a card of two copies.
 const ROW_ESTIMATE = 230
 // Groups loaded before only the rows in view are mounted (see the template).
@@ -284,10 +261,15 @@ interface GroupRow {
  */
 export default {
   name: 'DuplicatesSection',
-  components: { DuplicateGroupCard, InfiniteScrollTrigger, SegmentedControl, SongContextMenu },
-  props: {
-    /** Where the groups go; left out, they stay here. */
-    outputTo: { type: String, default: null },
+  components: {
+    AskDialog,
+    DuplicateGroupCard,
+    EmptyState,
+    InfiniteScrollTrigger,
+    SegmentedControl,
+    SongContextMenu,
+    ToolHead,
+    ToolProgress,
   },
   emits: ['count'],
   data() {
@@ -301,7 +283,6 @@ export default {
       libraries: [] as OwnLibrary[],
       /** What the next search takes in: the last one's until changed. */
       picked: [] as number[],
-      within: false,
       /** Whether picked was set from the last search yet. */
       scopeSet: false,
       /** The groups loaded so far, a page at a time as the list scrolls. */
@@ -313,6 +294,8 @@ export default {
       ROW_ESTIMATE,
       /** The copy chosen per group, the suggested one until changed. */
       keep: {} as Record<string, string>,
+      /** Before asking which kinds to accept. */
+      counting: false,
       busy: false,
       resolving: null as string | null,
       parting: null as string | null,
@@ -322,9 +305,10 @@ export default {
       /** Counts the lists asked for: only the last one asked is shown. */
       listSeq: 0,
       closed: false,
+      /** Calls off the decision that waits while all are accepted. */
+      stopWaiting: () => {},
       /** The copy whose excerpt is being fetched. */
       listening: null as string | null,
-      confirmingAll: false,
       /** Accepting every group's pick, one after the other. */
       accepting: null as { done: number; total: number; stopping: boolean } | null,
       /** The copy the song menu is open for. */
@@ -339,6 +323,9 @@ export default {
     showList(): boolean {
       return !!this.list?.searchedAt && !this.search?.running
     },
+    filtered(): boolean {
+      return !!(this.kind || this.words || this.library)
+    },
     /** One decision at a time: both change the list. */
     acting(): boolean {
       return this.resolving !== null || this.parting !== null || this.forgetting || !!this.accepting
@@ -346,9 +333,10 @@ export default {
     kinds(): SegmentedOption[] {
       return [
         { value: '', title: this.$t('tools.duplicates.all') },
-        { value: 'exact', title: this.$t('tools.duplicates.kindShort.exact') },
-        { value: 'audio', title: this.$t('tools.duplicates.kindShort.audio') },
-        { value: 'tags', title: this.$t('tools.duplicates.kindShort.tags') },
+        ...KINDS.map((value) => ({
+          value,
+          title: this.$t(`tools.duplicates.kindShort.${value}`),
+        })),
       ]
     },
     hasMore(): boolean {
@@ -429,15 +417,10 @@ export default {
     },
   },
   watch: {
-    // Within one library is no choice: not kept, to come back unasked
-    // when a second is picked again.
-    picked(picked: number[]) {
-      if (picked.length < 2) this.within = false
-    },
     // The groups waiting, for the tool's tab: unfiltered only, a filtered
     // count says nothing about what waits.
     'list.total'(total: number | undefined) {
-      if (!this.kind && !this.words && !this.library) this.$emit('count', total ?? 0)
+      if (!this.filtered) this.$emit('count', total ?? 0)
     },
     kind() {
       this.firstPage()
@@ -450,6 +433,9 @@ export default {
       this.filterTimer = setTimeout(() => this.firstPage(), FILTER_DELAY_MS)
     },
     showList() {
+      // The list comes back as a new element after a search.
+      this.resizeObserver?.disconnect()
+      this.resizeObserver = null
       void this.$nextTick(() => this.observeWidth())
     },
   },
@@ -458,11 +444,14 @@ export default {
     void this.loadLibraries()
   },
   mounted() {
+    this.$emitter.on('duplicatesChanged', this.load)
     this.observeWidth()
   },
   beforeUnmount() {
+    this.$emitter.off('duplicatesChanged', this.load)
     this.resizeObserver?.disconnect()
     this.closed = true
+    this.stopWaiting()
     this.stopPolling()
     if (this.filterTimer !== null) clearTimeout(this.filterTimer)
   },
@@ -519,7 +508,6 @@ export default {
       const scope = this.list.scope
       const known = this.libraries.map((l) => l.id)
       this.picked = scope.all ? known : scope.libraries.filter((id) => known.includes(id))
-      this.within = scope.within && this.picked.length > 1
       this.scopeSet = true
     },
     async load() {
@@ -583,9 +571,8 @@ export default {
       for (const group of groups) {
         if (known.has(group.id)) continue
         this.groups.push(group)
-        if (!group.songs.some((s) => s.id === this.keep[group.id])) {
+        if (!group.songs.some((s) => s.id === this.keep[group.id]))
           this.keep[group.id] = group.suggested
-        }
       }
     },
     /** A group decided on leaves the list where it is, without reloading
@@ -623,7 +610,9 @@ export default {
     },
     cardEvents(group: DuplicateGroup) {
       return {
-        'update:kept': (id: string) => (this.keep[group.id] = id),
+        'update:kept': (id: string) => {
+          this.keep[group.id] = id
+        },
         resolve: () => void this.resolve(group),
         apart: () => void this.keepApart(group),
         listen: (copy: DuplicateCopy) => void this.listen(copy),
@@ -660,10 +649,7 @@ export default {
         // Every library picked is all of them, those added later too.
         const all = this.libraries.length < 2 || this.picked.length === this.libraries.length
         const libraries = all ? [] : this.picked
-        this.search = await startDuplicateSearch({
-          libraries,
-          within: this.within && this.picked.length > 1,
-        })
+        this.search = await startDuplicateSearch(libraries)
       } catch (error) {
         if (ownLibraryErrorKey(error) === 'running') {
           this.search = await getDuplicateSearch().catch(() => this.search)
@@ -716,59 +702,125 @@ export default {
     async resolve(group: DuplicateGroup) {
       this.resolving = group.id
       try {
-        await resolveDuplicates(group.id, this.keep[group.id] ?? group.suggested)
+        const keep = this.keep[group.id] ?? group.suggested
+        await useTurnsStore().take(this.nameOf(group), (turn) =>
+          resolveDuplicates(group.id, keep, turn),
+        )
         this.drop(group)
       } catch (error) {
+        if (isCalledOff(error)) return
         const key = ownLibraryErrorKey(error)
         // Resolved elsewhere: gone from the list. The copy chosen went with
-        // another group: the list as it is now says how.
+        // another group, or the libraries are kept apart by now: the list as it
+        // is now says how.
         if (key === 'gone') this.drop(group)
-        else if (key === 'not_in_group') await this.loadList()
+        else if (key === 'not_in_group' || key === 'libraries_apart') await this.loadList()
         else this.refused(key, error)
       } finally {
         this.resolving = null
       }
     },
-    /** Every group the filter shows, each with its suggested copy or
+    nameOf(group: DuplicateGroup): string {
+      const song = group.songs.find(({ id }) => id === group.suggested) ?? group.songs[0]
+      return song?.title || this.$t('tools.duplicates.title')
+    },
+    /** Which kinds to accept, of those the filter shows, null when called off
+     * or when they could not be counted. */
+    async askKinds(): Promise<DuplicateKind[] | null> {
+      const filter = { library: this.library, words: this.words ?? '' }
+      this.counting = true
+      let found: { kind: DuplicateKind; count: number }[]
+      try {
+        found = (
+          await Promise.all(
+            (this.kind ? [this.kind] : KINDS).map(async (kind) => ({
+              kind,
+              count: (await listDuplicates({ ...filter, kind })).total,
+            })),
+          )
+        ).filter(({ count }) => count > 0)
+      } catch (error) {
+        this.failed(error)
+        return null
+      } finally {
+        this.counting = false
+      }
+      if (this.closed) return null
+      if (!found.length) {
+        await this.loadList()
+        return null
+      }
+      const picked = await (this.$refs.ask as InstanceType<typeof AskDialog>).pick({
+        options: found.map(({ kind, count }) => ({
+          value: kind,
+          label: this.$t(`tools.duplicates.kindShort.${kind}`),
+          count: this.$t('tools.duplicates.groups', { n: this.number(count) }, count),
+        })),
+        ask: (kinds) => {
+          const n = found.reduce((sum, f) => sum + (kinds.includes(f.kind) ? f.count : 0), 0)
+          return {
+            title: this.$t('tools.duplicates.acceptAllTitle'),
+            lines: [
+              n ? this.$t('tools.duplicates.acceptAllText', { n: this.number(n) }, n) : '',
+              this.libraries.length > 1 ? this.$t('tools.duplicates.acceptAllReach') : '',
+              kinds.includes('sound') ? this.$t('tools.duplicates.acceptAllSound') : '',
+            ].filter(Boolean),
+            confirm: this.$t('tools.duplicates.acceptAll'),
+            cancel: this.$t('common.cancel'),
+          }
+        },
+      })
+      return picked && KINDS.filter((kind) => picked.includes(kind))
+    },
+    /** Every group the filter shows, of the kinds agreed to, each with its suggested copy or
      * the one picked instead: first the whole list, so the pages do not
      * shift under the decisions; then one decision after another. A group
      * changed since the scan, or whose copies cannot be moved, is skipped,
-     * and so is one whose kept copy some account cannot see: that one is
-     * the admin's to decide. A scan or measuring starting stops it all. */
+     * and so is one whose kept copy some account cannot see: that is
+     * the admin's to decide. While a scan or another change is at the files
+     * it waits; called off there, it stops as with the button. */
     async acceptAll() {
-      this.confirmingAll = false
+      const kinds = await this.askKinds()
+      if (!kinds?.length || this.closed) return
       // Through the component, so the progress shows as it moves.
       this.accepting = { done: 0, total: 0, stopping: false }
+      const stop = new AbortController()
+      this.stopWaiting = () => stop.abort()
       const run = this.accepting
       let skipped = 0
       let outOfReach = 0
+      // As it was when asked, whatever is typed meanwhile.
+      const filter = { library: this.library, words: this.words ?? '' }
       try {
         const picks: [string, string][] = []
-        const filter = { kind: this.kind, library: this.library, words: this.words ?? '' }
-        let seen = 0
-        for (;;) {
-          const page = await listDuplicates({ ...filter, offset: seen })
-          seen += page.groups.length
-          for (const group of page.groups) {
-            const keep = this.keep[group.id] ?? group.suggested
-            const kept = group.songs.find((copy) => copy.id === keep)
-            if (kept?.losingIfKept?.length) outOfReach++
-            else picks.push([group.id, keep])
+        for (const kind of kinds) {
+          let seen = 0
+          for (;;) {
+            const page = await listDuplicates({ ...filter, kind, offset: seen })
+            seen += page.groups.length
+            for (const group of page.groups) {
+              const keep = this.keep[group.id] ?? group.suggested
+              const kept = group.songs.find((copy) => copy.id === keep)
+              if (kept?.losingIfKept?.length) outOfReach++
+              else picks.push([group.id, keep])
+            }
+            if (!page.groups.length || seen >= page.total || this.closed) break
           }
-          if (!page.groups.length || seen >= page.total || this.closed) break
         }
         run.total = picks.length
         for (const [id, keep] of picks) {
           if (run.stopping || this.closed) break
           try {
-            await resolveDuplicates(id, keep)
+            await useTurnsStore().take(
+              this.$t('tools.duplicates.acceptAll'),
+              (turn) => resolveDuplicates(id, keep, turn),
+              { signal: stop.signal },
+            )
             delete this.keep[id]
           } catch (error) {
+            if (isCalledOff(error)) break
+            if (isOutcomeUnknown(error)) throw error
             const key = ownLibraryErrorKey(error)
-            if (key === 'busy' || key === 'running') {
-              this.refused(key, error)
-              break
-            }
             if (key !== 'gone' && key !== 'not_in_group') skipped++
           }
           run.done++
@@ -777,6 +829,7 @@ export default {
         this.failed(error)
       } finally {
         this.accepting = null
+        this.stopWaiting = () => {}
       }
       if (this.closed) return
       // Nothing to accept: only what is left to decide is worth saying.
@@ -803,9 +856,13 @@ export default {
       }
       await this.loadList()
     },
+    stopAccepting() {
+      if (this.accepting) this.accepting.stopping = true
+      this.stopWaiting()
+    },
     refused(key: string | null, error: unknown) {
       if (this.closed) return
-      const known = ['changed', 'busy', 'running', 'move_failed']
+      const known = ['changed', 'move_failed']
       if (!key || !known.includes(key)) {
         this.failed(error)
         return
@@ -830,79 +887,34 @@ export default {
 </script>
 
 <style scoped>
-.dupes__intro {
-  max-width: 70ch;
-  margin-bottom: 16px;
-}
-
-.dupes__search {
-  margin-bottom: 16px;
-}
-
-.dupes__progress {
-  margin-top: 12px;
-  font-variant-numeric: tabular-nums;
-}
-
-.dupes__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-  margin-top: 12px;
-}
-
-.dupes__filters {
+.dupes {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 12px;
-}
-
-.dupes__words {
-  width: 100%;
-  max-width: 420px;
+  gap: 20px;
 }
 
 .dupes__scope {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 24px;
 }
 
 .dupes__libraries {
-  max-width: 420px;
+  flex: 0 1 420px;
 }
 
-.dupes__accept-reach {
-  margin-top: 8px;
-}
-
-.dupes__total {
-  display: flex;
+.dupes__kinds {
   flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px 12px;
-  margin-bottom: 12px;
 }
 
-.dupes__accept-all {
-  margin-bottom: 16px;
+.dupes__kinds :deep(.segmented__option) {
+  padding-inline: 12px;
+  white-space: nowrap;
 }
 
-.dupes__accepting {
-  margin-bottom: 16px;
-}
-
-.dupes__accepting-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  margin-top: 8px;
+.dupes__forget-apart {
+  align-self: center;
 }
 
 .dupes__row {

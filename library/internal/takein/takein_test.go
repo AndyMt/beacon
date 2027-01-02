@@ -653,13 +653,14 @@ func TestDownloadsRunOneAfterTheOther(t *testing.T) {
 		e.job.Run(ctx)
 		close(ran)
 	}()
-	first := e.ask(e.offer("a", tagsOf("A", "X", "Y", 1)))
+	// Held while asking: it can be through before its id is known here.
 	mu.Lock()
+	first := e.ask(e.offer("a", tagsOf("A", "X", "Y", 1)))
 	ids = []string{first.Download}
 	mu.Unlock()
 	waitFor(t, func() bool { d, _ := e.job.Download(first.Download); return d.State == Finished })
-	second := e.ask(e.offer("b", tagsOf("B", "X", "Y", 2)))
 	mu.Lock()
+	second := e.ask(e.offer("b", tagsOf("B", "X", "Y", 2)))
 	ids = []string{second.Download}
 	mu.Unlock()
 	waitFor(t, func() bool { d, _ := e.job.Download(second.Download); return d.State == Finished })
@@ -755,14 +756,17 @@ func TestTargetNames(t *testing.T) {
 			AlbumArtist: "SA", Year: 2001}, "SA/Unknown Album (2001)/From server.mp3"},
 		{tags.Track{Compilation: true, DisplayArtist: "One", Title: "x", Album: "Hits"},
 			store.TakeInSong{}, "Various Artists/Hits/x.mp3"},
+		// Under the first of several.
+		{tags.Parse(map[string][]string{"ALBUMARTIST": {"A & B"}, "ARTIST": {"A & B feat. C"}, "ARTISTS": {"A", "B", "C"}, "ALBUM": {"Hits"}, "TITLE": {"x"}}),
+			store.TakeInSong{}, "A/Hits/x.mp3"},
 		{tags.Track{DisplayAlbumArtist: "\t", Title: "\x00"}, store.TakeInSong{}, "Unknown Artist/Unknown Album/Untitled.mp3"},
 	}
 	for _, c := range cases {
-		if got := Target(c.track, c.song, "mp3"); got != c.want {
-			t.Errorf("%q, want %q", got, c.want)
+		if got, err := Target("", c.track, c.song, "mp3"); got != c.want {
+			t.Errorf("%q, want %q (%v)", got, c.want, err)
 		}
 	}
-	long := Target(tags.Track{Title: strings.Repeat("ü", 300)}, store.TakeInSong{}, "flac")
+	long, _ := Target("", tags.Track{Title: strings.Repeat("ü", 300)}, store.TakeInSong{}, "flac")
 	name := filepath.Base(long)
 	if len(name) > 255 || !strings.HasSuffix(name, "ü.flac") {
 		t.Errorf("%d bytes: %q", len(name), name)
@@ -774,6 +778,18 @@ func TestTargetNames(t *testing.T) {
 	}
 	if cleanSuffix(" .FLAC") != "flac" {
 		t.Error("FLAC")
+	}
+}
+
+func TestADownloadGoesWhereTheLibrarysPatternPutsIt(t *testing.T) {
+	e := newEnv(t)
+	e.lib.Pattern = "{artist}/{title}"
+	e.ask(e.offer("first", tagsOf("First", "A", "B", 1)))
+	if d := e.work(); d.Done != 1 {
+		t.Fatalf("%+v", d)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, "A", "First.flac")); err != nil {
+		t.Error(err)
 	}
 }
 

@@ -7,19 +7,20 @@
    - before it wasn't enough:
    -
    -   * only covers the scroll comes to rest on are fetched at all
-   -     (LOAD_SETTLE_MS),
+   -     (LOAD_SETTLE_MS) - one still in memory costs nobody anything and is
+   -     shown as soon as it is in view (showHeld),
    -   * at most MAX_CONCURRENT_LOADS are in flight across the whole app,
    -   * and a fetch is aborted the moment its cover stops being rendered.
    -
    - What it looks like is CoverFrame's, which is pure presentation here: it
-   - always receives an object URL for an image already in memory, so v-img's
-   - `eager` costs nothing and its own intersection handling would only get
-   - in the way. -->
+   - always receives an object URL for an image already in memory. -->
   <cover-frame
     ref="root"
     :src="displaySrc"
     :lazy-src="lazySrc"
     :pending="current !== null"
+    :still="!inView"
+    :instant="instant"
     :size="size"
     :rounded="rounded"
     :contain="contain"
@@ -35,6 +36,8 @@ import CoverFrame from './CoverFrame.vue'
 import {
   fetchArtistImageBatched,
   fetchCoverArtBatched,
+  heldArtistImage,
+  heldCoverArt,
   NoArtistImageError,
   NoCoverArtError,
 } from '@/services/connect/coverArtBatch'
@@ -183,6 +186,15 @@ interface Candidate {
   favicon: RadioFaviconRequest | null
 }
 
+/** Whether two candidate lists ask for the same pictures, at whatever size.
+ * By the whole address rather than the cover's id, which is only unique
+ * within one media server. */
+function samePictures(a: Candidate[], b: Candidate[]): boolean {
+  const pictures = (list: Candidate[]): string =>
+    JSON.stringify(list.map((c) => [c.url.replace(/([?&]size=)\d+/, '$1'), c.favicon]))
+  return pictures(a) === pictures(b)
+}
+
 /** A failed cover fetch, carrying the status it failed with — `undefined`
  * for a request that never got an answer at all (offline, connection
  * reset, a backend restarting mid-request). Both shapes matter: only the
@@ -285,13 +297,8 @@ export default {
       default: false,
     },
     /** A ready-made URL for a smaller copy of the same picture, shown
-     * while the real one is still being fetched. Handed straight to
-     * v-img's own `lazy-src`, which is what makes the swap a cross-fade:
-     * it keeps the small image on screen until the real one has decoded
-     * and then transitions between them, both inside the same element.
-     * Rendering the two as separate elements instead — which this did at
-     * first — has Vue unmount one and mount the other, and that shows as a
-     * flicker at exactly the moment the better picture arrives.
+     * while the real one is still being fetched. CoverFrame keeps it on
+     * screen until the real one has decoded, then fades between the two.
      *
      * Only ever set by the artwork viewer (ArtworkLightbox.vue), which is
      * opened from somewhere that already has the small version on screen;
@@ -366,8 +373,11 @@ export default {
       // show. Revoked whenever it's replaced or the component goes away —
       // an object URL keeps its blob alive until it is.
       objectUrl: null as string | null,
+      // Whether that image was in memory when the cover came into view - a
+      // fade is for one that arrives while somebody is looking.
+      instant: false,
       // The in-flight fetch, so it can be aborted. This is why the fetching
-      // isn't left to v-img: a request nobody is waiting for any more should
+      // isn't left to the <img>: a request nobody is waiting for any more should
       // stop costing bandwidth, a connection and (in the deployment above)
       // an authorisation lookup — and it should hand its concurrency slot to
       // the next cover immediately rather than when it happens to finish.
@@ -447,10 +457,17 @@ export default {
     // Watching the whole (always-freshly-built, see candidates() above)
     // array catches every reason its contents could have changed, not just
     // these two props specifically.
-    candidates() {
+    candidates(now: Candidate[], before: Candidate[]) {
       this.failedCount = 0
       this.cancelRetry()
       this.retryCount = 0
+      // The same picture for a box that has outgrown its tier: what is on
+      // screen stays until the larger copy is here.
+      if (this.displaySrc && samePictures(now, before)) {
+        this.abortLoad()
+        this.queueLoad()
+        return
+      }
       // A different cover entirely — drop what's on screen and fetch the new
       // one if this instance had already earned its place (an always-visible
       // instance like the player bar's own art, on every track change).
@@ -520,10 +537,34 @@ export default {
     },
     startSettle() {
       if (this.displaySrc || this.holdsLoadSlot || this.settleTimer !== null) return
+      if (this.showHeld()) return
       this.settleTimer = window.setTimeout(() => {
         this.settleTimer = null
         this.queueLoad()
       }, LOAD_SETTLE_MS)
+    },
+    /** Shows the cover right away if memory has it. Only past candidates
+     * known to have no image: one that disk or the backend may still have
+     * goes first, as it does in loadCandidates(). */
+    showHeld(): boolean {
+      for (let at = this.failedCount; at < this.candidates.length; at++) {
+        const blob = this.heldImage(this.candidates[at]!)
+        if (blob === undefined) return false
+        if (blob === null) continue
+        this.failedCount = at
+        this.instant = true
+        this.setObjectUrl(URL.createObjectURL(blob))
+        return true
+      }
+      return false
+    },
+    /** What memory says about a candidate, by the routes fetchCandidate()
+     * takes; undefined for the ones not kept there. */
+    heldImage(candidate: Candidate): Blob | null | undefined {
+      if (candidate.favicon) return undefined
+      if (candidate.coverArtId) return heldCoverArt(candidate.coverArtId, this.fetchSize)
+      if (useLibraryStore().client().isProxyUrl(candidate.url)) return undefined
+      return heldArtistImage(candidate.url)
     },
     /** The cover left the viewport (or is going away entirely). Everything it
      * has in progress is now work for a cover nobody is looking at, so all
@@ -634,6 +675,7 @@ export default {
           this.controller = controller
           try {
             const blob = await this.fetchCandidate(candidate, controller.signal)
+            this.instant = false
             this.setObjectUrl(URL.createObjectURL(blob))
             this.retryCount = 0
             return

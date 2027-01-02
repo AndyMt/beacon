@@ -128,6 +128,7 @@ const SERVICES = {
     { key: 'lrclib', host: 'lrclib.net', url: 'https://lrclib.net/', optOut: 'lyrics' },
     { key: 'lrcred', host: 'lrc.red', url: 'https://lrc.red/', optOut: 'lyrics' },
     { key: 'netease', host: 'music.163.com', url: 'https://music.163.com/', optOut: 'lyrics' },
+    { key: 'lastwave', host: 'clashgram.org', url: 'https://clashgram.org/', optOut: 'lyrics' },
     // Still in connect's code, so still listed - but switched off there
     // (connect/lyrics/__init__.py's DISABLED_SOURCES), and the dialog says
     // so rather than claiming a connection that is never made.
@@ -154,6 +155,9 @@ const SERVICES = {
       url: 'https://listenbrainz.org/',
       optOut: 'recommendations',
     },
+    // Only when an administrator has songs recognised, which needs an account
+    // there linked first: not linking one is the opt-out.
+    { key: 'acoustid', host: 'api.acoustid.org', url: 'https://acoustid.org/' },
     {
       key: 'coverartarchive',
       host: 'coverartarchive.org',
@@ -174,8 +178,12 @@ const SERVICES = {
       // Same partial gating as MusicBrainz above.
       optOut: 'recommendationsPartial',
     },
-    // Only for a preview, and only once Deezer has none.
-    { key: 'itunes', host: 'itunes.apple.com', url: 'https://www.apple.com/itunes/' },
+    // The builder's charts, and previews once Deezer has none.
+    {
+      key: 'itunes',
+      host: 'rss.marketingtools.apple.com, itunes.apple.com',
+      url: 'https://www.apple.com/itunes/',
+    },
     // Only for a photo neither Deezer nor Fanart.tv has, and off with the
     // latter.
     {

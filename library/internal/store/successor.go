@@ -20,7 +20,7 @@ func (s *Store) MissingCandidate(ctx context.Context, id string) (DuplicateCandi
 	var since int64
 	err := s.db.QueryRowContext(ctx, `SELECT s.id, s.library_id, l.path, s.path, s.suffix, s.bitrate,
 		s.size, s.mtime, s.duration, s.artist, s.title, s.mbz_recording_id, s.missing_since
-		FROM song s JOIN library l ON l.id = s.library_id WHERE s.id = ? AND s.missing = 1 AND s.deleted_at = 0`, id).
+		FROM song s JOIN library l ON l.id = s.library_id WHERE s.id = ? AND `+lostSong, id).
 		Scan(&c.ID, &c.LibraryID, &c.LibraryPath, &c.Path, &c.Suffix, &c.Bitrate, &c.Size, &c.Mtime,
 			&c.Duration, &c.Artist, &c.Title, &c.Recording, &since)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -32,7 +32,7 @@ func (s *Store) MissingCandidate(ctx context.Context, id string) (DuplicateCandi
 // MissingCandidates are every missing song as the duplicate search would
 // see it, for the fingerprints it keeps of them.
 func (s *Store) MissingCandidates(ctx context.Context) ([]DuplicateCandidate, error) {
-	return s.candidates(ctx, `s.missing = 1 AND s.deleted_at = 0`)
+	return s.candidates(ctx, lostSong)
 }
 
 // SongsAddedSince are the present songs first scanned at or after since
@@ -41,10 +41,16 @@ func (s *Store) SongsAddedSince(ctx context.Context, since int64) ([]DuplicateCa
 	return s.candidates(ctx, `s.missing = 0 AND s.created_at >= ?`, since)
 }
 
+// CandidatesOf are these songs, to compare their quality.
+func (s *Store) CandidatesOf(ctx context.Context, songs []string) ([]DuplicateCandidate, error) {
+	return s.candidates(ctx, `s.id IN (SELECT value FROM json_each(?))`, jsonList(songs))
+}
+
 func (s *Store) candidates(ctx context.Context, where string, args ...any) ([]DuplicateCandidate, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT s.id, s.library_id, l.path, s.path, s.suffix, s.bitrate,
-		s.size, s.mtime, s.duration, s.artist, s.title, s.mbz_recording_id
-		FROM song s JOIN library l ON l.id = s.library_id WHERE `+where+` ORDER BY s.library_id, s.path`, args...)
+		s.size, s.mtime, s.duration, s.artist, s.title, s.mbz_recording_id, COALESCE(h.acoustid, '')
+		FROM song s JOIN library l ON l.id = s.library_id
+		LEFT JOIN song_sound h ON h.song_id = s.id AND h.sure AND abs(h.duration - s.duration) < 1 WHERE `+where+` ORDER BY s.library_id, s.path`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -53,7 +59,7 @@ func (s *Store) candidates(ctx context.Context, where string, args ...any) ([]Du
 	for rows.Next() {
 		var c DuplicateCandidate
 		if err := rows.Scan(&c.ID, &c.LibraryID, &c.LibraryPath, &c.Path, &c.Suffix, &c.Bitrate,
-			&c.Size, &c.Mtime, &c.Duration, &c.Artist, &c.Title, &c.Recording); err != nil {
+			&c.Size, &c.Mtime, &c.Duration, &c.Artist, &c.Title, &c.Recording, &c.Sound); err != nil {
 			return nil, err
 		}
 		out = append(out, c)

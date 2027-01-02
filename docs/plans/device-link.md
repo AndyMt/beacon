@@ -1,6 +1,9 @@
 # Pairing a desktop app with a Beacon server
 
-Built on `feature/device-link`, not released yet. The desktop app bundles its
+Status: built, released in 1.12.0 (2026-11-17), external sources shared since
+1.13.0.
+
+The desktop app bundles its
 own connect, so its Stats page only knew what was played on that machine, and
 its account settings stopped at that installation. This connects a desktop app
 to a Beacon server, so both show the same history and follow the same
@@ -31,6 +34,7 @@ Playing never waits for the network, and what was made offline goes out later.
 | Cast permissions, Hue, integration key, remote PIN   | bound to a house or an installation             |
 | Favourites, ratings, playlists, Navidrome's queue    | already on the media server                     |
 | `releaseNotesSeen`                                   | names an app version, and the two run different |
+| `tidyStepsAway`                                      | the tools are not in the desktop app            |
 
 Considered and left out for now: a queue for Jellyfin and Plex, radio stations,
 and steering the desktop through the server
@@ -105,7 +109,37 @@ account settings: those are written whole, so a device holding an older copy
 would take back a correction made elsewhere. Zero is kept as a row, so that a
 device still holding the old value hears it was undone. The renderer keeps
 reading localStorage, and brings it in step at login: the account wins for
-songs it knows, and what only this device knows goes up.
+songs it knows, and what only this device knows goes up. A song shown in
+between brings its own along with its sheet (`offset` in the answer to
+`lyrics-sheets`, missing from an older server), so an open window does not show
+a sheet picked elsewhere with the correction of the last one. Picking another
+match resets the correction.
+
+A correction remembers the sheet it was made for (`sheets` beside `offsets`,
+`offset_sheet` beside `offset`; `{"source": "file", "id": ""}` is the file's own
+lyrics) and moves no other. Where that is unknown, because it is older or comes
+from an older side, it goes for whatever the account sees. A match picked by
+hand takes none made for another sheet, so the sheets go up before the
+corrections. An older server leaves `sheets` unread, and a desktop keeps its own
+when the value comes back unchanged without one.
+
+## Lyrics sheets
+
+Which sheet a song shows (source and id, `core/lyrics_sheets.py`), since two
+devices looking it up by themselves can end at differently timed ones (#121),
+and a correction only fits the sheet it was made for. The first one found
+stands, one picked by hand replaces any other. Lyrics in the file itself come
+before a found sheet, not before a picked one. A sheet with word times that
+came in for a found one is reported with `instead_of`, and only replaces the
+very sheet named there. A server from before that keeps its own; the desktop
+stays with the new one and reports it again.
+
+Asked per song (`GET /device-link/lyrics-sheets?song_id=`), not as a whole:
+there is one for nearly every song ever played. What the desktop has and the
+server lacks goes up when its song is next shown. The matches picked by hand go
+up at the pairing, with `unless_picked`: one picked on the server stays. Nor
+does a sheet the server found replace a pick made on the desktop. A server from
+before this answers 404, and the desktop keeps to its own.
 
 ## Custom themes
 
@@ -392,16 +426,14 @@ media server, so with nobody signed in there, playing on the desktop answers
 
 Only for what is playing now, not by search: a free search would turn the key
 into a proxy to the lyrics providers, and each lookup tells them what somebody
-listens to. Uses `auto_for_party()`, so a song the app asks about shares the
-cache with everybody else, and adds the account's correction from
-`lyrics_offsets`, returned as `offset` and not baked into `lines`.
+listens to. Uses `lyrics_for_apps()`: the sheet the account sees, or else the
+automatic match, from the cache everybody shares. The account's correction from
+`lyrics_offsets` is returned as `offset` and not baked into `lines`, and is 0
+where it was made for other lyrics than these.
 
 A line counts as reached at `position - offset >= time`, as in Beacon's own
 panel. A song with no lyrics found answers 200 with no `lines`; nothing playing,
 or radio, answers 404.
-
-This is the automatic match. A listener who picked other lyrics by hand in
-Beacon sees those there, and the app the automatic ones.
 
 ### Reaching it
 
@@ -473,7 +505,7 @@ these rights tells that app live what is playing.
 
 ## Control and home automation
 
-Built; the hardware check is still open (see Open). Replaces the integration
+Built. Replaces the integration
 key: Home Assistant becomes an app with a device key, and a key can be given
 the right to steer playback.
 
@@ -556,12 +588,13 @@ builds the queue itself from the stored login and casts it:
   409 rather than being taken over.
 
 That cast goes into the account's own connect session, the one every browser
-of the account shares (`services/connect/session-id.ts`), so an open tab shows
-it and one opened later picks it up. The key remembers the session it was made
-in; a key from before that takes the account's session most recently in use.
-A browser signed in there keeps its own login. Only with no session of the
-account around does the key get one of its own (`key-<id>-...`), which no
-browser sees.
+of the account shares (`connect/core/session_keys.py`), so an open tab shows
+it and one opened later picks it up. A browser signed in there keeps its own
+login. Where the account uses its server under a second address, the session
+most recently in use is taken.
+
+A key only works while its account's server is one people may sign in at
+(`connect/core/allowed_servers.py`).
 
 Without either, 409 `no_speaker`. `GET /player/devices` lists what may be
 named.
@@ -668,9 +701,3 @@ password, and `integration_key.py`, `integration_streams` and the old section go
 - Starting on a speaker another listener holds answers 409 and leaves it alone.
 - Revoking ends an open player stream.
 - Old Home Assistant entries keep working against this release unchanged.
-
-## Open
-
-What is still open from this plan, the control part included, is in
-[backlog/device-link/](../backlog/README.md#apps-and-home-automation), one file
-per item.

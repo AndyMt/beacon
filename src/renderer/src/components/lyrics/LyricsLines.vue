@@ -37,21 +37,34 @@
       class="lyrics-panel__line"
       :class="{
         'lyrics-panel__line--clickable': interactive,
-        'lyrics-panel__line--active': index === activeIndex,
-        'lyrics-panel__line--past': index < activeIndex,
+        'lyrics-panel__line--active': sungNow.has(index),
+        'lyrics-panel__line--backing': sungNow.has(index) && backing.has(index),
+        'lyrics-panel__line--past': line.time <= position && !sungNow.has(index),
       }"
       :title="lineTitle"
       @click="interactive && $emit('line-click', line)"
     >
-      {{ line.text || '♪' }}
+      <template v-if="sungNow.get(index)">
+        <span
+          v-for="(word, k) in sungNow.get(index)"
+          :key="k"
+          class="lyrics-panel__word"
+          :class="{ 'lyrics-panel__word--ahead': k >= (sung[index] ?? 0) }"
+          >{{ word.text }}</span
+        >
+      </template>
+      <template v-else>{{ line.text || '♪' }}</template>
     </div>
     <div class="lyrics-panel__pad" />
   </div>
 </template>
 
 <script lang="ts">
-import type { PropType } from 'vue'
+import { markRaw, type PropType } from 'vue'
+import { activeLineIndex, backingLines, sungLines } from '@/services/lyrics/activeLine'
 import type { LyricLine } from '@/services/lyrics/parseLrc'
+import { sungWords, wordsOfLine, type TimedText } from '@/services/lyrics/sungWords'
+import { playbackClock } from '@/services/lights/stagePreview'
 
 /** The lines themselves: the status message, the plain text, or the synced
  * list following playback. No store of its own - LyricsPanel feeds it the
@@ -73,6 +86,12 @@ export default {
     position: {
       type: Number,
       default: 0,
+    },
+    /** Whether the position is moving: words are followed between its
+     * steps. */
+    playing: {
+      type: Boolean,
+      default: false,
     },
     /** Shown instead of the lines when there are none to show. */
     status: {
@@ -109,6 +128,9 @@ export default {
       // First placement after a song's lyrics (re)load jumps instantly
       // instead of animating up from wherever the scroll happened to be.
       skipNextScrollAnimation: true,
+      /** Of each line being sung, how many of its words have been. */
+      sung: {} as Record<number, number>,
+      rt: markRaw({ clock: playbackClock(), frame: 0 }),
     }
   },
   computed: {
@@ -122,20 +144,56 @@ export default {
       if (!this.interactive) return undefined
       return this.calibrating ? this.$t('lyrics.calibrateHere') : this.$t('lyrics.seekHere')
     },
-    // Index of the last line whose timestamp has passed — lines are always
-    // time-sorted ascending (see services/lyrics/parseLrc.ts), so this is
-    // "how far into the list has playback gotten."
     activeIndex(): number {
-      if (!this.synced) return -1
-      let index = -1
-      for (let i = 0; i < this.lines.length; i++) {
-        if (this.lines[i]!.time > this.position) break
-        index = i
+      return this.synced ? activeLineIndex(this.lines, this.position) : -1
+    },
+    backing(): ReadonlySet<number> {
+      return backingLines(this.lines)
+    },
+    /** As text, so that it changes when the lines do and not with every step
+     * of the position. */
+    sungKey(): string {
+      return this.synced ? sungLines(this.lines, this.position).join() : ''
+    },
+    /** The lines being sung in the pieces they are timed in; null where only
+     * the line has a time. */
+    sungNow(): Map<number, TimedText[] | null> {
+      const now = new Map<number, TimedText[] | null>()
+      for (const index of this.sungKey ? this.sungKey.split(',').map(Number) : []) {
+        const line = this.lines[index]
+        if (line) now.set(index, wordsOfLine(line))
       }
-      return index
+      return now
+    },
+    followsWords(): boolean {
+      return this.playing && [...this.sungNow.values()].some((words) => words !== null)
     },
   },
   watch: {
+    sungNow: {
+      immediate: true,
+      handler() {
+        // A line another one joins goes on where it is.
+        this.sung = Object.fromEntries(
+          [...this.sungNow.keys()].map((index) => [index, this.sung[index] ?? 0]),
+        )
+        this.followWords()
+      },
+    },
+    position() {
+      this.followWords()
+    },
+    // For the clock, which has to know of a pause.
+    playing() {
+      this.followWords()
+    },
+    followsWords: {
+      immediate: true,
+      handler(follows: boolean) {
+        cancelAnimationFrame(this.rt.frame)
+        if (follows) this.rt.frame = requestAnimationFrame(this.tick)
+      },
+    },
     // A new song's lyrics replacing the old ones — reset scroll to the top
     // immediately (this component instance persists across song changes,
     // its scroll position doesn't reset on its own) and let the next
@@ -162,7 +220,9 @@ export default {
     activeIndex: {
       immediate: true,
       handler(newIndex: number, oldIndex: number | undefined) {
-        if (newIndex < 0 || newIndex === oldIndex) return
+        // Before the first line there is nothing to leave at first, but the
+        // song can come back there: on repeat, or a seek into the intro.
+        if (newIndex === oldIndex || (newIndex < 0 && oldIndex === undefined)) return
         this.jumpToActive()
       },
     },
@@ -175,7 +235,20 @@ export default {
       this.jumpToActive()
     },
   },
+  beforeUnmount() {
+    cancelAnimationFrame(this.rt.frame)
+  },
   methods: {
+    tick() {
+      this.rt.frame = requestAnimationFrame(this.tick)
+      this.followWords()
+    },
+    followWords() {
+      const heard = this.rt.clock(performance.now(), this.position, this.playing)
+      for (const [index, words] of this.sungNow) {
+        if (words) this.sung[index] = sungWords(words, heard, this.sung[index] ?? 0)
+      }
+    },
     /** Scrolls once the new lines are actually in the DOM *and* laid out.
      * nextTick alone isn't enough: it fires when Vue has patched the DOM,
      * which is before the browser has given those elements a height, and
@@ -185,11 +258,14 @@ export default {
     },
     scrollToActive() {
       if (this.autoscrollPaused) return
-      const el = (this.$refs.lineRefs as HTMLElement[] | undefined)?.[this.activeIndex]
-      el?.scrollIntoView({
-        behavior: this.skipNextScrollAnimation ? 'auto' : 'smooth',
-        block: 'center',
-      })
+      const behavior = this.skipNextScrollAnimation ? 'auto' : 'smooth'
+      if (this.activeIndex < 0) {
+        const list = this.$refs.scrollEl as HTMLElement | undefined
+        if (this.synced) list?.scrollTo?.({ top: 0, behavior })
+      } else {
+        const el = (this.$refs.lineRefs as HTMLElement[] | undefined)?.[this.activeIndex]
+        el?.scrollIntoView({ behavior, block: 'center' })
+      }
       this.skipNextScrollAnimation = false
     },
     /** Scrolling by hand takes the list over: autoscroll stops and stays
@@ -345,6 +421,20 @@ export default {
   text-shadow: 0 0 24px rgba(var(--v-theme-primary), 0.45);
 }
 
+/* Sung behind the active line, and so lit less. */
+.lyrics-panel__line--backing {
+  opacity: 0.7;
+  text-shadow: none;
+}
+
+.lyrics-panel__word {
+  transition: opacity 0.12s linear;
+}
+
+.lyrics-panel__word--ahead {
+  opacity: 0.45;
+}
+
 .lyrics-panel__line--plain {
   white-space: pre-line;
   color: rgba(var(--v-theme-on-surface), 0.55);
@@ -443,7 +533,8 @@ export default {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .lyrics-panel__line {
+  .lyrics-panel__line,
+  .lyrics-panel__word {
     transition: none;
   }
 

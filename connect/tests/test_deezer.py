@@ -457,6 +457,7 @@ def _album_track(track_id: int, title: str, position: int, disc: int = 1, **extr
         ("1989 (Taylor's Version) (Deluxe)", "1989 taylors version"),
         ("1989 (Big Machine Radio Release Special)", "1989 big machine radio release special"),
         ("Live (at Wembley)", "live at wembley"),
+        ("Song ()", "song"),
     ],
 )
 def test_album_base_drops_edition_suffixes_and_nothing_else(title, base):
@@ -643,3 +644,43 @@ async def test_a_spent_quota_is_told_from_a_refusal():
 
 def test_status_route(client):
     assert client.get("/deezer/status").json() == {"available": True, "previews": True}
+
+
+async def test_artist_top_of_a_shared_name_is_the_one_with_the_titles():
+    search = {
+        "data": [
+            {"id": 1, "name": "Fergie", "nb_fan": 9000},
+            {"id": 2, "name": "Fergie", "nb_fan": 5},
+            {"id": 3, "name": "Fergie & Friend", "nb_fan": 1},
+        ]
+    }
+    listed = [{"data": [{"title": "Fergie"}]}, {"data": [{"title": "Glamorous"}]}]
+    listed += [{"data": [{"title": "Teknoise"}]}, {"data": []}]
+    ours = ["Teknoise (Someone's remix)", "Fergie"]
+    with _patch_get(search, *listed, {"data": [_track("Level Up", "Fergie")]}) as get:
+        top = await deezer.get_artist_top("Fergie", 6, ours)
+    assert get.call_args_list[-1].args[0].endswith("/artist/2/top")
+    assert [t["title"] for t in top] == ["Level Up"]
+    # Nobody has them: no songs rather than the wrong one's.
+    with _patch_get(search, *listed):
+        assert await deezer.get_artist_top("Fergie", 6, ["Something Else"]) == []
+
+
+def test_the_link_of_a_shared_name_is_asked_for_once(client):
+    page = "https://www.deezer.com/artist/"
+    search = {
+        "data": [
+            {"id": 1, "name": "Sasha", "nb_fan": 9, "link": f"{page}1"},
+            {"id": 2, "name": "Sasha", "link": f"{page}2"},
+        ]
+    }
+    listed = [{"data": []}, {"data": [{"title": "If You Believe"}]}]
+    listed += [{"data": [{"title": "Xpander"}]}, {"data": []}]
+    asked = {"name": "Sasha", "title": ["Xpander (Edit)"]}
+    with _patch_get(search, *listed) as get:
+        for _ in range(2):
+            link = client.get("/deezer/artist-link", params=asked).json()["link"]
+            assert link == f"{page}2"
+    assert get.await_count == 5
+    with _patch_get(search):
+        assert client.get("/deezer/artist-link", params={"name": "Sasha"}).json() == {"link": None}

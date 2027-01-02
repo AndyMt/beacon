@@ -14,9 +14,10 @@ so they're bridged as binary passthroughs instead (see media/bridge.py).
 
 Internet radio stations are the one exception to "translates real Jellyfin
 API calls": Jellyfin has no concept of user-managed stations at all, so
-those four endpoints are instead backed by connect's own local station list
-(see media/base.py, which is where they actually live — shared with
-plex_bridge.py, since the logic is identical regardless of backend).
+those four endpoints are instead backed by the station list connect keeps
+for the account (see media/base.py, which is where they actually live —
+shared with plex_bridge.py, since the logic is identical regardless of
+backend).
 
 Endpoints with no sensible Jellyfin (or self-hosted) equivalent —
 Navidrome's startScan/getScanStatus, personal 1-5 star ratings — are
@@ -38,7 +39,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from core import client_cert
+from core import client_cert, redirects
 
 from . import bridge
 from .base import (
@@ -64,7 +65,10 @@ def _get_client() -> httpx.AsyncClient:
     global _client
     if _client is None:
         _client = httpx.AsyncClient(
-            follow_redirects=True, timeout=60, verify=client_cert.ssl_context()
+            follow_redirects=True,
+            event_hooks={"response": [redirects.check_async]},
+            timeout=60,
+            verify=client_cert.ssl_context(),
         )
     return _client
 
@@ -109,6 +113,14 @@ async def close() -> None:
 # server (moving into Beacon's own library, core/move_in.py).
 _SONG_LIST_FIELDS = "Genres,ArtistItems,DateCreated,MediaSources,ProviderIds"
 
+# What every album listing asks for. SortName is not in Jellyfin's default
+# answer, and both the frontend's A-Z dividers and the merge of several
+# libraries need it; without ChildCount an album has 0 songs.
+_ALBUM_LIST_FIELDS = "Genres,DateCreated,ChildCount,SortName"
+
+# A search that may hold albums, alone or beside songs.
+_SEARCH_FIELDS_WITH_ALBUMS = f"{_SONG_LIST_FIELDS},ChildCount,SortName"
+
 
 def _is_favorite(item: dict) -> bool:
     return bool((item.get("UserData") or {}).get("IsFavorite"))
@@ -122,6 +134,14 @@ def _cover_art_id(item: dict) -> str:
     every item response that has artwork at all; an item without one keeps
     the bare id."""
     return artwork_id(item["Id"], (item.get("ImageTags") or {}).get("Primary"))
+
+
+def _genre_names(item: dict) -> list[str]:
+    """Every genre, one name each. A tag written as one "Trance;Dance;Pop"
+    string reaches Jellyfin unsplit on some libraries, which would make one
+    giant genre."""
+    genres = item.get("Genres") or []
+    return [name.strip() for genre in genres for name in genre.split(";") if name.strip()]
 
 
 def _map_song(item: dict) -> dict:
@@ -146,9 +166,10 @@ def _map_song(item: dict) -> dict:
         song["discNumber"] = item["ParentIndexNumber"]
     if item.get("ProductionYear") is not None:
         song["year"] = item["ProductionYear"]
-    genres = item.get("Genres") or []
+    genres = _genre_names(item)
     if genres:
         song["genre"] = genres[0]
+    set_field(song, "genres", [{"name": genre} for genre in genres])
     album_id = item.get("AlbumId")
     if album_id:
         song["albumId"] = album_id
@@ -212,7 +233,6 @@ def _map_song_detail(item: dict) -> dict:
     # mapping above.
     set_field(song, "channelCount", audio.get("Channels"))
     set_field(song, "sortName", item.get("SortName"))
-    set_field(song, "genres", [{"name": genre} for genre in (item.get("Genres") or [])])
     set_field(
         song,
         "artists",
@@ -259,17 +279,14 @@ def _map_album(item: dict) -> dict:
         album["artistId"] = artist_items[0]["Id"]
     if item.get("ProductionYear") is not None:
         album["year"] = item["ProductionYear"]
-    genres = item.get("Genres") or []
+    genres = _genre_names(item)
     if genres:
         album["genre"] = genres[0]
     # OpenSubsonic's album extras, for the album page's header. Jellyfin
     # keeps a record label among an album's Studios (rarely filled), and
     # the MusicBrainz release as the MusicBrainzAlbum provider id - the
     # same thing Navidrome sends as musicBrainzId.
-    # A tag written as one "Trance;Dance;Pop" string reaches Jellyfin
-    # unsplit on some libraries, which would make one giant genre.
-    split = [g.strip() for genre in genres for g in genre.split(";") if g.strip()]
-    set_field(album, "genres", [{"name": g} for g in split])
+    set_field(album, "genres", [{"name": genre} for genre in genres])
     set_field(
         album,
         "recordLabels",
@@ -642,9 +659,7 @@ async def get_album_list2(params: dict, media: JellyfinClient) -> dict:
             Recursive="true",
             StartIndex=str(start),
             Limit=str(limit),
-            # SortName is not in Jellyfin's default answer, and both the
-            # frontend's A-Z dividers and the merge below need it.
-            Fields="Genres,DateCreated,ChildCount,SortName",
+            Fields=_ALBUM_LIST_FIELDS,
             **_ALBUM_SORT_PARAMS[sort_type],
             **scope,
         )
@@ -747,6 +762,7 @@ async def get_artist(params: dict, media: JellyfinClient) -> dict:
         ArtistIds=artist_id,
         IncludeItemTypes="MusicAlbum",
         Recursive="true",
+        Fields=_ALBUM_LIST_FIELDS,
     )
     artist = _map_artist(item)
     artist["album"] = [_map_album(a) for a in albums.get("Items", [])]
@@ -773,7 +789,7 @@ async def _search_in_folders(
             Recursive="true",
             StartIndex=str(start),
             Limit=str(limit),
-            Fields=_SONG_LIST_FIELDS,
+            Fields=_SEARCH_FIELDS_WITH_ALBUMS if item_type == "MusicAlbum" else _SONG_LIST_FIELDS,
             **term,
         )
 
@@ -861,7 +877,7 @@ async def search3(params: dict, media: JellyfinClient) -> dict:
         # See _SONG_LIST_FIELDS for why this list is as short as it is -
         # it matters most here, where a bulk load asks for thousands of
         # items at once.
-        "Fields": _SONG_LIST_FIELDS,
+        "Fields": _SEARCH_FIELDS_WITH_ALBUMS if album_count > 0 else _SONG_LIST_FIELDS,
     }
     if query:
         jf_params["searchTerm"] = query
@@ -918,6 +934,7 @@ async def get_starred2(params: dict, media: JellyfinClient) -> dict:
         IncludeItemTypes="MusicAlbum",
         Filters="IsFavorite",
         Recursive="true",
+        Fields=_ALBUM_LIST_FIELDS,
     )
     artists = await _jf_get_items(
         media,
@@ -955,6 +972,7 @@ async def _starred_in_folders(media: JellyfinClient, folders: list[str]) -> dict
             IncludeItemTypes="MusicAlbum",
             Filters="IsFavorite",
             Recursive="true",
+            Fields=_ALBUM_LIST_FIELDS,
         )
         artists = await _jf_get_artists(media, folder_id, Filters="IsFavorite")
         return songs.get("Items", []), albums.get("Items", []), artists.get("Items", [])
@@ -1246,6 +1264,7 @@ async def start_scan(params: dict, media: JellyfinClient) -> dict:
         libraries = [library for library in libraries if library["ItemId"] in targets]
     for library in libraries:
         await _jf_request("POST", media, f"/Items/{quote_id(library['ItemId'])}/Refresh")
+    bridge.forget_listings()
     return {"scanStatus": {"scanning": True}}
 
 
@@ -1253,14 +1272,17 @@ async def get_scan_status(_params: dict, media: JellyfinClient) -> dict:
     """Whether that scan is still running, and how far along it is — both
     read from the library list itself, which carries a per-library
     RefreshStatus and RefreshProgress (verified live 2026-08-27: "Active"
-    with a percentage while scanning, "Idle" with none when not).
+    with a percentage while scanning, "Idle" with none when not). "Queued"
+    is a scan that was accepted and waits for its turn.
 
     No count of processed items, unlike Navidrome's own extension —
     Jellyfin only knows a percentage, so `count` is left out entirely
     rather than filled with a number that would be wrong (see the
     frontend's own handling of a missing count)."""
     libraries = await _music_libraries(media)
-    scanning = any(library.get("RefreshStatus") == "Active" for library in libraries)
+    scanning = any(library.get("RefreshStatus") in ("Active", "Queued") for library in libraries)
+    if not scanning:
+        bridge.forget_listings()
     status: dict = {"scanning": scanning}
     # Averaged across libraries: a server with two music libraries is
     # halfway done when one has finished, not 100% done.

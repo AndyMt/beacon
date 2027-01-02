@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import re
+import sys
 import traceback
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
@@ -34,10 +35,19 @@ load_dotenv()
 # Its threads gain nothing on matrices this small.
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
+# connect starting itself as a worker (core/sort_worker.py): before the app is
+# built, whose log file and settings belong to the one that is running.
+if __name__ == "__main__" and sys.argv[1:] == ["--sort-worker"]:
+    from core import sort_worker
+
+    sort_worker.run()
+    sys.exit()
+
 from core import (
     account_settings,
     api_keys,
     audiomuse,
+    auth,
     client_cert,
     data_migration,
     guest,
@@ -60,6 +70,7 @@ from core.log_redaction import redact
 from core.loop_health import monitor_loop_lag
 from core.party import party, reap_stale_party
 from core.paths import log_file
+from core.queue_advance import keep_songs_ahead
 from core.remote import reap_stale_remote, remote
 from core.session import reap_stale_sessions, registry
 from core.state import PORT, get_local_ip
@@ -69,6 +80,7 @@ from media import jellyfin_bridge, linked_bridge, plex_bridge
 from media.login_errors import LoginFailed
 from routes.account_settings import router as account_settings_router
 from routes.api_keys import router as api_keys_router
+from routes.apple_music import router as apple_music_router
 from routes.audiomuse import router as audiomuse_router
 from routes.cast_permissions import router as cast_permissions_router
 from routes.coverart import router as coverart_router
@@ -91,7 +103,10 @@ from routes.jellyfin_auth import router as jellyfin_auth_router
 from routes.join import router as join_router
 from routes.library_artist_picture import router as library_artist_picture_router
 from routes.library_audiomuse import router as library_audiomuse_router
+from routes.library_import import router as library_import_router
+from routes.library_lyrics import router as library_lyrics_router
 from routes.library_plays import router as library_plays_router
+from routes.library_sort import router as library_sort_router
 from routes.library_take_in import router as library_take_in_router
 from routes.lights import router as lights_router
 from routes.linked_servers import router as linked_servers_router
@@ -100,9 +115,11 @@ from routes.local_mix import router as local_mix_router
 from routes.local_stream import reset_hls_encodes
 from routes.local_stream import router as local_stream_router
 from routes.log_level import router as log_level_router
+from routes.login_servers import router as login_servers_router
 from routes.loudness import router as loudness_router
 from routes.lyrics import router as lyrics_router
 from routes.lyrics_offsets import router as lyrics_offsets_router
+from routes.lyrics_sheets import router as lyrics_sheets_router
 from routes.media_gate import router as media_gate_router
 from routes.milkdrop_presets import router as milkdrop_presets_router
 from routes.navidrome import router as navidrome_router
@@ -124,6 +141,7 @@ from routes.recommendations import router as recommendations_router
 from routes.remote import router as remote_router
 from routes.server_link import router as server_link_router
 from routes.stream import router as stream_router
+from routes.tagging import router as tagging_router
 from routes.take_in import router as take_in_router
 from routes.upnp import router as upnp_router
 from routes.volume import router as volume_router
@@ -424,6 +442,7 @@ async def lifespan(_: FastAPI):
     party_reaper_task = asyncio.create_task(reap_stale_party())
     pairing_reaper_task = asyncio.create_task(reap_stale_pairings())
     loop_lag_task = asyncio.create_task(monitor_loop_lag())
+    songs_ahead_task = asyncio.create_task(keep_songs_ahead())
     upnp_renewal_task = asyncio.create_task(_renew_upnp_subscriptions())
     mdns_task = asyncio.create_task(mdns.keep_announced())
     server_link_task = asyncio.create_task(server_link.run())
@@ -436,6 +455,7 @@ async def lifespan(_: FastAPI):
         party_reaper_task,
         pairing_reaper_task,
         loop_lag_task,
+        songs_ahead_task,
         upnp_renewal_task,
         mdns_task,
         server_link_task,
@@ -564,11 +584,12 @@ async def _guest_gate(request: Request, call_next):
     return await call_next(request)
 
 
-_ALLOWED_ORIGIN_REGEX = r"http://localhost(:[0-9]+)?"
+# "(?!)" matches nothing.
+_ALLOWED_ORIGIN_REGEX = "(?!)" if auth.HOSTED else r"http://localhost(:[0-9]+)?"
 # Electron's file:// page and the dev servers on localhost are the only
 # cross-origin callers; the Docker build is same-origin behind nginx, and
 # /device-link/v1/ answers any origin itself (routes/device_link.py).
-_ALLOWED_ORIGINS = ["null"]
+_ALLOWED_ORIGINS = [] if auth.HOSTED else ["null"]
 app.add_middleware(
     CORSMiddleware,
     # No cookies are ever used for auth here (X-Connect-Token/X-Connect-Session
@@ -662,6 +683,7 @@ app.include_router(plex_auth_router)
 app.include_router(discovery_router)
 app.include_router(volume_router)
 app.include_router(join_router)
+app.include_router(login_servers_router)
 app.include_router(log_level_router)
 app.include_router(diagnostics_router)
 app.include_router(lights_router)
@@ -673,6 +695,7 @@ app.include_router(audiomuse_router)
 app.include_router(pairing_router)
 app.include_router(lyrics_router)
 app.include_router(lyrics_offsets_router)
+app.include_router(lyrics_sheets_router)
 app.include_router(milkdrop_presets_router)
 app.include_router(now_playing_router)
 app.include_router(waveform_router)
@@ -682,12 +705,16 @@ app.include_router(recommendations_router)
 app.include_router(fanart_router)
 app.include_router(navidrome_router)
 # Before own_library_router: its last route passes every other path on.
+app.include_router(tagging_router)
 app.include_router(take_in_router)
 app.include_router(downloads_router)
 app.include_router(own_library_router)
 app.include_router(library_plays_router)
 app.include_router(library_audiomuse_router)
+app.include_router(library_lyrics_router)
 app.include_router(library_artist_picture_router)
+app.include_router(library_import_router)
+app.include_router(library_sort_router)
 app.include_router(library_take_in_router)
 app.include_router(listenbrainz_router)
 app.include_router(play_history_router)
@@ -696,6 +723,7 @@ app.include_router(device_link_router)
 app.include_router(device_link_v1_router)
 app.include_router(server_link_router)
 app.include_router(deezer_router)
+app.include_router(apple_music_router)
 app.include_router(previews_router)
 app.include_router(external_source_router)
 app.include_router(external_ui_router)

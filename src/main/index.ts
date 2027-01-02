@@ -293,6 +293,14 @@ function createWindow(): void {
     return { action: 'deny' }
   })
 
+  // The preload hands window.api to whatever page is in this window, so no
+  // other page may get in: a dropped file, or a link without a new window.
+  // Loading the app itself again has to work.
+  mainWindow.webContents.on('will-navigate', (event) => {
+    const page = (url: string) => url.replace(/[?#].*$/, '')
+    if (page(event.url) !== page(mainWindow.webContents.getURL())) event.preventDefault()
+  })
+
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
@@ -695,11 +703,8 @@ function finishQuit(): void {
 // otherwise (or until its own session-idle reaper eventually kicks in, way
 // later than a user would expect). Only the renderer's connect store can
 // actually stop it correctly though: doing it here would need the same
-// per-login connect session id computeConnectSessionId() derives in the
-// renderer (services/connect/session-id.ts) from data (server URL, user
-// identity) this process has no access to — calling /stop with the wrong
-// session id would silently no-op against an unrelated session instead of
-// the one actually casting. So: ask the renderer, wait briefly for it to
+// key to the account's connect session, which only the renderer has
+// (stores/auth.ts). So: ask the renderer, wait briefly for it to
 // confirm, then tear down for real either way.
 function requestQuit(): void {
   if (quitting) return

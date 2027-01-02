@@ -1,6 +1,6 @@
 ---
 group: listening
-order: 8
+order: 10
 ---
 
 # Room lights
@@ -34,6 +34,12 @@ Light takes a moment to get from Beacon to the lamps, and how long depends on th
 ## Why do the lights not flash at the start of a song, or not at all in some songs?
 
 For the first second or two of a song, while Beacon works out its beats, the lights stay on steadily. After that they flash only where a beat is actually heard: through a breakdown without drums they stop flashing and breathe gently with what still plays, and a song without a steady beat, such as a ballad without drums or spoken word, gets no flashes at all - the brightness then only follows how loud the song is. The Calm style never flashes.
+
+## Who can control the lights?
+
+Whoever may cast at that moment: the lights are in the room the speakers are in. On a Beacon server, the rules under Settings > Casting for [who may cast](casting.md#can-i-keep-people-from-casting-from-outside-the-home-network) hold for them as well, including the one for outside the home network. That covers everything in the lights dialog, connecting and removing the bridge too. Everybody else does not see the lights at all.
+
+There is one bridge for the whole Beacon, not one per account. Connecting one takes a press of the button on the bridge itself.
 
 ## Beacon does not find my Hue bridge
 

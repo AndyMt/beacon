@@ -1,13 +1,10 @@
 # Plan: Beacon's own library, without a media server
 
-Status: planned 2026-12-07, reworked 2026-12-11 into a service of its own in
-Go that measures into the files. Phase 1 built on `feature/own-library`
-(2026-12-12), compared with Navidrome and signed in to through the UI, see
-"Phase 1 so far"; phase 2 under way. 2026-12-12: no settings in the
-environment any more, the library is recognised by its mount and set up in
-Beacon (see "Switched on by its mount" and "The first account"). The first
-live test comes after phase 3. What had to be decided is decided, see the
-end.
+Status: phases 1 to 8 built, released as a beta in 2.0.0 (2026-12-19). Phase 9,
+tags and importing, has its own plan ([tagging.md](tagging.md)). Planned
+2026-12-07, reworked 2026-12-11 into a service of its own in Go that measures
+into the files. The "so far" sections are reports from the time each phase was
+built; what was decided is at the end.
 
 ## What it is for
 
@@ -565,15 +562,10 @@ ffmpeg:
 
 ### Tags from MusicBrainz (later)
 
-- **Found by fingerprint and ids**: AcoustID (chromaprint, an AcoustID key
-  needed), the MusicBrainz ids a file already has, then the tags. Matched
-  per album, since a release is what MusicBrainz describes.
-- **Nothing without a look.** The admin sees each album's proposal against
-  its current tags and takes it, edits it or leaves it.
-- **Written into the files**, by the same rules as above. The song keeps
-  its id, since the id does not depend on the tags.
-- **MusicBrainz' rules**: at most one request a second, and a User-Agent that
-  names the application, never the user.
+Planned in `tagging.md`, with editing by hand, renaming and an import folder.
+What holds from here: nothing is written without a look at old and new values,
+matching goes by album, and a song keeps its id, since the id does not depend
+on the tags.
 
 ## Duplicates
 
@@ -582,9 +574,10 @@ them. The library makes the hard part easier: it holds every account's
 listening itself, so nothing has to be looked up through the Subsonic API
 or guessed from a path.
 
-- **Three kinds**: the same file (hash), the same recording (audio
+- **Four kinds**: the same file (hash), the same recording (audio
   fingerprint), the same song by its tags (artist and title, with the
-  same length or audio, an edit included).
+  same length or audio, an edit included), and the same sound under other
+  names (below).
   Fingerprints come from chromaprint: the bundled ffmpeg's `chromaprint`
   muxer. An AcoustID key is optional and only adds the
   AcoustID ids.
@@ -610,11 +603,15 @@ or guessed from a path.
 - **Each library on its own, or all together** (asked for and built
   2026-12-14). A
   copy in a second library is often there on purpose, as libraries are
-  how songs are given to some accounts and not others. When starting a
-  search the admin picks which libraries it takes in (all by default) and
-  whether copies are compared across them or only within each one; the
-  choice is remembered for the next search and stored with its groups,
-  so the listing says what they came from. Groups can be filtered by
+  how songs are given to some accounts and not others. So libraries are kept
+  apart unless the admin says otherwise (2026-12-29, `libraries_apart`, a
+  switch beside the libraries, shown from two on; before, each search asked).
+  It holds for the search, for the groups of an earlier one, for the other
+  files of a song with wrong tags and for what is suggested for a missing
+  song, and the library refuses to sort a file out for one of another
+  library. When starting a search the admin picks which libraries it takes in
+  (all by default); that is remembered for the next search and stored with its
+  groups, so the listing says what they came from. Groups can be filtered by
   library. A group across libraries says, before a copy is kept, which
   accounts cannot reach the kept copy: their favourites, ratings and
   playlist entries would move to a song they cannot see, so for them the
@@ -626,7 +623,7 @@ or guessed from a path.
   added later included. A search of some libraries keeps the
   fingerprints of the others, which take long to compute again. If the
   libraries last searched were deleted since, none is picked rather
-  than all of them; within a single library is no choice and not kept.
+  than all of them, and the tidy steps lead to that choice.
   The library filter offers the libraries the last search took in.
 
 ## Deleting songs
@@ -691,9 +688,10 @@ only later.
   after a confirmation, does it earlier.
 - **`.beacon-duplicates/` is emptied the same way** (decided and built
   2026-12-14). A duplicate's history went to the kept copy, so
-  only the file goes. That needs the move recorded with its date, as the
-  journal record is gone once a decision commits; files moved there
-  before stay until removed by hand, since only recorded moves are
+  only the file goes, and the empty entry with it. Until then the entry is
+  marked missing but not listed under Missing files. That needs the move
+  recorded with its date, as the journal record is gone once a decision
+  commits; files moved there before stay until removed by hand, since only recorded moves are
   deleted. Until then a resolved duplicate can be fetched back from the
   folder by hand. The duplicates page shows how many files wait
   there and when the next go.
@@ -916,7 +914,8 @@ Each one ends in something usable and a decision whether to go on.
    server, downloaded into the own library as files, where that server
    allows downloads (see "Downloading from other servers", asked for
    2026-12-14).
-9. **Tags from MusicBrainz.** Proposals per album, written into the files.
+9. **Tags from MusicBrainz.** Proposals per album, written into the files,
+   then renaming and importing; see `tagging.md`.
 
 ### Phase 1 so far
 
@@ -1367,7 +1366,7 @@ start in `start.sh` and the image, `test-library.yml`, Dependabot for Go.
 
 - **The search** (`library/internal/duplicates`, migration
   `0007_duplicates.sql`), started by the admin, in the background, one
-  at a time: the three passes of "Duplicates" above, taken over from
+  at a time: the passes of "Duplicates" above, the first three taken over from
   beacon-tools with its thresholds. The same file is the same bytes:
   only files of a size another one has too are read and hashed, so a
   library without such copies is barely touched, and a hardlink of a file
@@ -1471,6 +1470,20 @@ start in `start.sh` and the image, `test-library.yml`, Dependabot for Go.
   meanwhile drops out without a word, a refusal (changed, busy, running,
   move failed) says why. Functional only; the polish comes once the
   feature stands.
+- **The same sound under other names** (kind `sound`, migration 0050): a
+  fourth pass over the best copy of each set so far and the songs without
+  tags. It groups by the AcoustID the sound check or the tagging stored
+  (`song_sound`, only the sure ones) and asks AcoustID nothing. AcoustID
+  files two songs under one id now and then, so the fingerprints of the
+  files themselves always decide, also at the same length; without them
+  nothing is grouped. Another version in the title keeps songs apart as
+  everywhere. The copy kept keeps its tags, and the better file may be the
+  one with the wrong name: so the card shows each copy's name, marks the
+  one the sound check heard as another song and leads to its tags.
+  "Accept all suggestions" takes these groups too (first left out, changed
+  2026-12-25): a misnamed copy that stays is still on the sound check's list,
+  so its tags can be corrected afterwards. The question before it lists the
+  kinds with their number, and each can be left out.
 - **Not duplicates:** a group can be kept apart instead (`POST
   /duplicates/{id}/apart`). Its copies that are there are stored as pairs
   (`duplicate_apart`, migration 0010), and a search leaves out a group whose
@@ -2225,10 +2238,19 @@ and licence.
   Subsonic describes it; Navidrome 0.65 lists only the one asking.
 - **Not yet announced**: `songLyrics` version 2 (word-level lyrics);
   Navidrome has it.
+- **Lyrics from online (2027-01-01)**: Navidrome has them through plugins. Here
+  another app gets what the account sees in Beacon, asked of connect
+  (`/library-lyrics`): a match picked by hand, else the file's, else the
+  lyrics services. The timing correction is put into the lines, as many apps
+  ignore the offset; the file's `[offset:]` is then left out, as the correction
+  was made without it. Where the services cannot be reached the app gets an
+  error, not an empty answer it would keep. Beacon itself gets the file's only:
+  it looks for others by its own means and would take these for the file's.
 
 #### Layer 4 so far (2026-12-14)
 
-`internal/compat`: Navidrome 0.65.0 in Docker and the library scan
+`internal/compat`: Navidrome in Docker (0.66.0 since 2026-12-23, with no
+new difference) and the library scan
 `testmusic.NavidromeLibrary` (layer 3's library) and `SplitCredits` (an
 album artist who sings on none of the songs, a guest) and get about a
 hundred requests: browsing, lists, search, lyrics, the empty states,

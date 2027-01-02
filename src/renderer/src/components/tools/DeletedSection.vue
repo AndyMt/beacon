@@ -1,101 +1,73 @@
 <template>
   <section class="deleted">
-    <h2 class="section-title">{{ $t('tools.deleted.title') }}</h2>
-    <p class="text-body-medium text-medium-emphasis deleted__intro">
-      {{ $t('tools.deleted.intro') }}
-    </p>
+    <tool-head :text="$t('tools.deleted.intro')">
+      <template #status>
+        <p v-if="loadError" class="text-body-small text-error" role="alert">{{ loadError }}</p>
+      </template>
+      <!-- Also without a song in the list: what lay beside songs goes too. -->
+      <v-btn
+        variant="tonal"
+        rounded="pill"
+        prepend-icon="mdi-delete-sweep-outline"
+        :disabled="busy !== null"
+        :loading="busy === EMPTY"
+        @click="emptyNow"
+      >
+        {{ $t('tools.deleted.empty') }}
+      </v-btn>
+    </tool-head>
 
-    <div class="beacon-panel deleted__panel">
-      <p v-if="loadError" class="text-body-small text-error">{{ loadError }}</p>
-      <p v-else-if="list" class="text-body-medium">
-        {{
-          list.total
-            ? $t('tools.deleted.count', { n: number(list.total) }, list.total)
-            : $t('tools.deleted.none')
-        }}
-      </p>
-      <p v-if="result" class="text-body-small text-medium-emphasis">{{ result }}</p>
-      <div class="deleted__actions">
-        <v-btn
-          variant="text"
-          rounded="pill"
-          prepend-icon="mdi-delete-sweep-outline"
-          :disabled="busy !== null"
-          :loading="busy === EMPTY"
-          @click="confirming = true"
-        >
-          {{ $t('tools.deleted.empty') }}
-        </v-btn>
-      </div>
-    </div>
-
-    <!-- The songs: beside the controls when the page has room
-       - (ToolsView.vue), as in MissingSection.vue. -->
-    <Teleport :to="outputTo || 'body'" :disabled="!outputTo" defer>
-      <div v-if="songs.length" class="deleted__output">
-        <h3 v-if="outputTo" class="eyebrow-label panel-title">{{ $t('tools.deleted.title') }}</h3>
-        <div class="beacon-panel deleted__songs">
-          <ul class="deleted__list">
-            <li v-for="song in songs" :key="song.id" class="deleted__row">
-              <div class="deleted__text">
-                <span class="text-body-medium deleted__ellipsis">
-                  {{ song.title }}<template v-if="song.artist"> - {{ song.artist }}</template>
-                </span>
-                <span class="text-body-small text-medium-emphasis deleted__ellipsis">{{
-                  song.path
-                }}</span>
-                <span v-if="heldOf(song)" class="text-body-small text-medium-emphasis">
-                  {{ heldOf(song) }}
-                </span>
-                <span class="text-body-small text-medium-emphasis">{{ datesOf(song) }}</span>
-                <span v-if="song.fileGone" class="text-body-small text-medium-emphasis">
-                  {{ $t('tools.deleted.fileGone') }}
-                </span>
-              </div>
-              <v-btn
-                icon="mdi-restore"
-                variant="text"
-                size="small"
-                :aria-label="$t('tools.deleted.restore')"
-                :title="song.fileGone ? $t('tools.deleted.fileGone') : $t('tools.deleted.restore')"
-                :disabled="song.fileGone || busy !== null"
-                :loading="busy === song.id"
-                @click="restore(song)"
-              />
-            </li>
-          </ul>
-          <v-btn
-            v-if="hasMore"
-            variant="text"
-            size="small"
-            :loading="loadingMore"
-            :disabled="busy !== null"
-            class="deleted__more"
-            @click="more"
-          >
-            {{ $t('tools.missing.more') }}
-          </v-btn>
+    <entry-list :entries="songs">
+      <template #empty>
+        <empty-state
+          v-if="list && !loadError"
+          icon="mdi-delete-empty-outline"
+          :title="$t('tools.deleted.none')"
+        />
+      </template>
+      <template #list="{ current, open }">
+        <div class="beacon-panel beacon-panel--flush">
+          <list-row
+            v-for="song in songs"
+            :key="song.id"
+            :name="song.title"
+            :artist="song.artist"
+            :line="song.album || song.path"
+            :state="stateOf(song)"
+            opens
+            :current="song.id === current"
+            @open="open(song.id)"
+          />
         </div>
-      </div>
-    </Teleport>
-
-    <v-dialog v-model="confirming" max-width="420">
-      <v-card>
-        <v-card-title>{{ $t('tools.deleted.emptyTitle') }}</v-card-title>
-        <v-card-text>{{ $t('tools.deleted.emptyText') }}</v-card-text>
-        <v-card-actions>
-          <v-spacer />
-          <v-btn variant="text" @click="confirming = false">{{ $t('common.cancel') }}</v-btn>
-          <v-btn color="error" variant="flat" @click="emptyNow">
-            {{ $t('tools.deleted.empty') }}
+        <infinite-scroll-trigger
+          :disabled="!hasMore || loadingMore || busy !== null || !!loadError"
+          @trigger="more"
+        />
+      </template>
+      <template #detail="{ entry: song }">
+        <gone-song-detail :song="song" :notes="notesOf(song)" :libraries="false">
+          <v-btn
+            variant="tonal"
+            rounded="pill"
+            prepend-icon="mdi-restore"
+            :disabled="song.fileGone || busy !== null"
+            :loading="busy === song.id"
+            @click="restore(song)"
+          >
+            {{ $t('tools.deleted.restore') }}
           </v-btn>
-        </v-card-actions>
-      </v-card>
-    </v-dialog>
+        </gone-song-detail>
+      </template>
+    </entry-list>
+
+    <ask-dialog ref="ask" />
   </section>
 </template>
 
 <script lang="ts">
+import AskDialog from '@/components/AskDialog.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import InfiniteScrollTrigger from '@/components/InfiniteScrollTrigger.vue'
 import {
   emptyTrash,
   listDeleted,
@@ -104,35 +76,39 @@ import {
   type DeletedList,
   type DeletedSong,
 } from '@/services/connect/ownLibrary'
+import { isOutcomeUnknown } from '@/services/connect/patiently'
 import { formatNumber } from '@/services/library/statsFormat'
 import { emitter } from '@/emitter'
+import { isCalledOff, useTurnsStore } from '@/stores/turns'
 import { describeHeld } from './held'
+import EntryList from './EntryList.vue'
+import GoneSongDetail from './GoneSongDetail.vue'
+import ListRow from './ListRow.vue'
+import ToolHead from './ToolHead.vue'
 
 /** Marks emptying the trash in flight, where a song id marks a restore. */
 const EMPTY = '*'
 
 /** Refusals of a restore the section words itself. */
-const REFUSALS = [
-  'busy',
-  'occupied',
-  'trash_gone',
-  'read_only',
-  'move_failed',
-  'not_found',
-] as const
+const REFUSALS = ['occupied', 'trash_gone', 'read_only', 'move_failed', 'not_found'] as const
 
 /**
  * Songs deleted from the library (docs/plans/own-library.md, "Deleting
  * songs"): their files wait in the library's .beacon-deleted folder for
  * 30 days, and until then a song comes back with everything that hung on
- * it. Emptying now deletes every file waiting, the duplicates moved aside
- * included.
+ * it. So does a duplicate moved aside, whose favourites and plays went to
+ * the copy kept.
  */
 export default {
   name: 'DeletedSection',
-  props: {
-    /** Where the songs go; left out, they stay here. */
-    outputTo: { type: String, default: null },
+  components: {
+    AskDialog,
+    EmptyState,
+    EntryList,
+    GoneSongDetail,
+    InfiniteScrollTrigger,
+    ListRow,
+    ToolHead,
   },
   emits: ['count'],
   data() {
@@ -142,8 +118,6 @@ export default {
       loadError: '',
       loadingMore: false,
       busy: null as string | null,
-      confirming: false,
-      result: '',
       EMPTY,
     }
   },
@@ -171,20 +145,37 @@ export default {
     date(unix: number): string {
       return new Date(unix * 1000).toLocaleDateString(this.$i18n.locale)
     },
-    datesOf(song: DeletedSong): string {
-      return this.$t('tools.deleted.dates', {
-        deleted: this.date(song.deletedAt),
-        goes: this.date(song.goesAt),
-      })
+    stateOf(song: DeletedSong): string {
+      // The end of a long line is cut off: when it goes matters most.
+      return this.notesOf(song).reverse().join(' · ')
     },
-    heldOf(song: DeletedSong): string {
-      return describeHeld(song, this.$t)
+    notesOf(song: DeletedSong): string[] {
+      if (song.fileGone) return [this.$t('tools.deleted.fileGone')]
+      const dates = { deleted: this.date(song.deletedAt), goes: this.date(song.goesAt) }
+      const held = song.duplicate ? this.$t('tools.deleted.duplicate') : describeHeld(song, this.$t)
+      return [held, this.$t('tools.deleted.dates', dates)].filter(Boolean)
+    },
+    say(level: 'success' | 'information' | 'error', message: string): void {
+      emitter.emit('toast', { level, title: this.$t('tools.deleted.title'), message })
+    },
+    failed(error: unknown): void {
+      const why = isOutcomeUnknown(error)
+        ? this.$t('turns.noAnswer')
+        : this.$t('tools.deleted.failed', { error: String(error) })
+      this.say('error', why)
     },
     async load(): Promise<void> {
       try {
-        const list = await listDeleted()
+        const wanted = this.songs.length
+        let list = await listDeleted()
+        let { songs } = list
+        // As far as it was loaded, or going on in a long list would end.
+        while (songs.length < Math.min(wanted, list.total) && list.songs.length) {
+          list = await listDeleted(songs.length)
+          songs = [...songs, ...list.songs]
+        }
         this.list = list
-        this.songs = list.songs
+        this.songs = songs
         this.loadError = ''
       } catch (error) {
         this.loadError = this.$t('tools.missing.loadFailed', { error: String(error) })
@@ -205,43 +196,53 @@ export default {
     },
     async restore(song: DeletedSong): Promise<void> {
       this.busy = song.id
-      this.result = ''
       try {
-        await restoreDeleted(song.id)
-        this.result = this.$t('tools.deleted.restored', { title: song.title })
+        await useTurnsStore().take(song.title, (turn) => restoreDeleted(song.id, turn))
+        this.say('success', this.$t('tools.deleted.restored', { title: song.title }))
         await this.load()
       } catch (error) {
+        if (isCalledOff(error)) return
         const key = ownLibraryErrorKey(error)
-        this.result = (REFUSALS as readonly (string | null)[]).includes(key)
-          ? this.$t(`tools.deleted.refused.${key}`)
-          : this.$t('tools.deleted.failed', { error: String(error) })
+        if ((REFUSALS as readonly (string | null)[]).includes(key))
+          this.say('information', this.$t(`tools.deleted.refused.${key}`))
+        else this.failed(error)
         if (key === 'not_found' || key === 'trash_gone') await this.load()
       } finally {
         this.busy = null
       }
     },
     async emptyNow(): Promise<void> {
-      this.confirming = false
+      const sure = await (this.$refs.ask as InstanceType<typeof AskDialog>).ask({
+        title: this.$t('tools.deleted.emptyTitle'),
+        lines: [this.$t('tools.deleted.emptyText')],
+        confirm: this.$t('tools.deleted.empty'),
+        cancel: this.$t('common.cancel'),
+        destructive: true,
+      })
+      if (!sure) return
       this.busy = EMPTY
-      this.result = ''
       try {
-        const done = await emptyTrash()
-        this.result = done.waiting
-          ? this.$t(
-              'tools.deleted.emptiedWaiting',
-              { n: this.number(done.files), waiting: this.number(done.waiting) },
-              done.files,
-            )
-          : this.$t('tools.deleted.emptied', { n: this.number(done.files) }, done.files)
-        if (done.outOfReach) {
-          this.result += ` ${this.$t('tools.deleted.keptOutOfReach', { n: this.number(done.outOfReach) }, done.outOfReach)}`
-        }
+        const done = await useTurnsStore().take(this.$t('tools.deleted.empty'), emptyTrash)
+        const lines = [
+          done.waiting
+            ? this.$t(
+                'tools.deleted.emptiedWaiting',
+                { n: this.number(done.files), waiting: this.number(done.waiting) },
+                done.files,
+              )
+            : this.$t('tools.deleted.emptied', { n: this.number(done.files) }, done.files),
+          done.outOfReach
+            ? this.$t(
+                'tools.deleted.keptOutOfReach',
+                { n: this.number(done.outOfReach) },
+                done.outOfReach,
+              )
+            : '',
+        ]
+        this.say(done.outOfReach ? 'information' : 'success', lines.filter(Boolean).join(' '))
         await this.load()
       } catch (error) {
-        this.result =
-          ownLibraryErrorKey(error) === 'busy'
-            ? this.$t('tools.deleted.refused.busy')
-            : this.$t('tools.deleted.failed', { error: String(error) })
+        if (!isCalledOff(error)) this.failed(error)
       } finally {
         this.busy = null
       }
@@ -251,63 +252,9 @@ export default {
 </script>
 
 <style scoped>
-.deleted__intro {
-  margin-bottom: 16px;
-}
-
-.deleted__panel {
+.deleted {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-
-.deleted__songs {
-  display: flex;
-  flex-direction: column;
-}
-
-/* Under the controls when it was not sent beside them. */
-.deleted__panel + .deleted__output {
-  margin-top: 16px;
-}
-
-.deleted__actions {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.deleted__list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.deleted__row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--beacon-hairline);
-}
-
-.deleted__row:last-child {
-  border-bottom: none;
-}
-
-.deleted__text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1;
-}
-
-.deleted__ellipsis {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.deleted__more {
-  align-self: center;
+  gap: 20px;
 }
 </style>

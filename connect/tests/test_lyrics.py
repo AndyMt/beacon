@@ -1,6 +1,7 @@
 """Tests for the remote-lyrics endpoints (/lyrics/search, /lyrics/auto,
 /lyrics/by-remote-id) and the shared search-result ranking."""
 
+import asyncio
 import logging
 import time
 from unittest.mock import AsyncMock, patch
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import lyrics.lookup as lyrics_lookup
+from core import lookups_allowed, server_link
 from core.mix_engine import MixItem
 from lyrics import (
     ACTIVE_SOURCES,
@@ -17,7 +19,13 @@ from lyrics import (
     order_search_results,
 )
 from lyrics.lookup import GET_FETCHERS, SEARCH_FETCHERS, parse_sources, reset_cache
-from lyrics.shared import parse_lyrics
+from lyrics.shared import (
+    has_word_timing,
+    parse_lyrics,
+    spaced_as_in,
+    with_timed_words,
+    without_word_timing,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -199,6 +207,76 @@ def test_order_search_results_does_not_mistake_a_word_for_a_credit():
     assert order_search_results({"artist": "A", "name": "Left"}, results)[0]["score"] > 0.0
 
 
+@pytest.mark.parametrize(
+    "artist, name, found_artist, found_name",
+    [
+        ("Sia", "Cheap Thrills", "Sia, Sean Paul", "Cheap Thrills"),
+        ("Nick Cave & The Bad Seeds", "Song", "Nick Cave", "Song"),
+        ("The Weeknd", "Song", "Weeknd & Daft Punk", "Song"),
+        ("The Beatles", "Help! - Remastered 2009", "The Beatles", "Help!"),
+        ("David Bowie", "Heroes", "David Bowie", "Heroes - 2017 Remaster"),
+        ("A", "Song", "A", "Song (Remastered 2011)"),
+    ],
+)
+def test_order_search_results_sees_past_extra_artists_and_remasters(
+    artist, name, found_artist, found_name
+):
+    results = [{"artist": found_artist, "name": found_name}]
+    assert order_search_results({"artist": artist, "name": name}, results)[0]["score"] <= 0.05
+
+
+@pytest.mark.parametrize(
+    "artist, name, found_artist, found_name",
+    [
+        ("Queen", "Song", "Queen Latifah", "Song"),
+        ("A", "Song", "A", "Song - Live"),
+        ("A", "Song", "A", "Song (Live / Remastered 2011)"),
+        ("A", "Song", "A", "Song (Remix)"),
+        ("A", "Song", "A", "Song (Acoustic)"),
+    ],
+)
+def test_order_search_results_still_tells_other_artists_and_versions_apart(
+    artist, name, found_artist, found_name
+):
+    results = [{"artist": found_artist, "name": found_name}]
+    assert order_search_results({"artist": artist, "name": name}, results)[0]["score"] > 0.3
+
+
+@pytest.mark.parametrize("known", [None, False])
+@pytest.mark.parametrize("name, other", [("Love", "Real Love"), ("Home", "Coming Home")])
+def test_order_search_results_puts_the_title_before_a_synced_other_song(name, other, known):
+    results = [
+        {"artist": "A", "isSync": True, "name": other, "duration": 200},
+        {"artist": "A", "isSync": known, "name": name, "duration": 200},
+    ]
+    params = {"artist": "A", "name": name, "duration": 200}
+    assert order_search_results(params, results)[0]["name"] == name
+
+
+def test_order_search_results_keeps_synced_first_among_spellings_of_a_title():
+    results = [
+        {"artist": "A", "isSync": False, "name": "Dont Stop"},
+        {"artist": "A", "isSync": True, "name": "Don't Stop!"},
+    ]
+    assert order_search_results({"artist": "A", "name": "Dont Stop"}, results)[0]["isSync"]
+
+
+def test_order_search_results_refuses_the_vocal_version_for_an_instrumental():
+    name = "A Rather Long Title for a Song (Instrumental)"
+    results = [
+        {"artist": "A", "name": "A Rather Long Title for a Song"},
+        {"artist": "A", "name": "A Rather Long Title for a Song - Instrumental"},
+    ]
+    ranked = order_search_results({"artist": "A", "name": name}, results)
+    assert [r["score"] > lyrics_lookup.MATCH_THRESHOLD for r in ranked] == [False, True]
+    # A title that merely has the word in it is none.
+    results = [{"artist": "A", "name": "Instrumental Illness"}]
+    assert (
+        order_search_results({"artist": "A", "name": "Instrumental Illness"}, results)[0]["score"]
+        == 0
+    )
+
+
 def test_artist_matches_accepts_the_same_act_billed_differently():
     # A featured artist, a dropped article, a spacing difference — all the
     # same act, and all of them fail a plain similarity check.
@@ -242,11 +320,32 @@ def test_has_sung_lines_rejects_a_sheet_that_is_only_credits():
     assert not has_sung_lines("")
 
 
+@pytest.mark.parametrize(
+    "sheet, sung",
+    [
+        ("[00:12.00]Elle me dit : viens danser\n[00:15.00]Encore", 2),
+        ("Elle me dit : viens danser\nEncore", 2),
+        ("[00:12.00]Lui : Bonjour\n[00:15.00]Elle : Bonsoir", 2),
+        ("Lui : Bonjour\nElle : Bonsoir", 2),
+        ("[00:12.00]Music : la la\n[01:40.00]Music : la la la", 2),
+        ("[00:00.00]Ukulele : X\n[00:04.00]Executive Producer : Y\n[00:12.00]First line", 1),
+        ("混音工程师 : X\nComposer : Y\nFirst line", 1),
+    ],
+)
+def test_only_roles_before_a_colon_are_credits(sheet, sung):
+    """French puts a space before every colon. The same sheets as in
+    parseLrc.test.ts: both sides have to agree on them."""
+    assert len(parse_lyrics(sheet)[1]) == sung
+    assert has_sung_lines(sheet)
+
+
 def test_has_sung_lines_rejects_neteases_instrumental_placeholder():
     # Verbatim from NetEase (Nils Frahm, "Says"; 2026-10-11): a timed line
     # that reads like lyrics and only says "pure music, please enjoy".
     assert not has_sung_lines("[00:00.00] 作曲 : Nils Oliver Frahm\n[00:05.00]纯音乐，请欣赏\n")
     assert not has_sung_lines("[00:05.00]纯音乐，请欣赏")
+    assert not has_sung_lines("[00:00.00]纯音乐，请欣赏\n[00:05.00] 作曲 : X")
+    assert not has_sung_lines("[ar:Some Artist]\n作词 : X")
 
 
 # ── parse_lyrics ───────────────────────────────────────────────────────────
@@ -264,6 +363,21 @@ def test_parse_lyrics_times_a_synced_sheet():
 def test_parse_lyrics_repeats_a_shared_chorus_line():
     _, lines = parse_lyrics("[00:10.00][00:40.00]Chorus")
     assert lines == [{"time": 10.0, "text": "Chorus"}, {"time": 40.0, "text": "Chorus"}]
+
+
+def test_parse_lyrics_reads_a_colon_before_the_fraction():
+    _, lines = parse_lyrics("[00:10:50]First")
+    assert lines == [{"time": 10.5, "text": "First"}]
+
+
+def test_parse_lyrics_reads_spaces_around_the_tags():
+    _, lines = parse_lyrics(" [00:10.00] [00:40.00]Chorus")
+    assert lines == [{"time": 10.0, "text": "Chorus"}, {"time": 40.0, "text": "Chorus"}]
+
+
+def test_parse_lyrics_leaves_headers_out_of_an_untimed_sheet():
+    _, lines = parse_lyrics("[ti:Song]\n[AR: Someone]\n[Chorus]\n[Chorus: Both]\nLa la")
+    assert [line["text"] for line in lines] == ["[Chorus]", "[Chorus: Both]", "La la"]
 
 
 def test_parse_lyrics_sorts_lines_by_time():
@@ -312,7 +426,9 @@ async def test_party_fallback_does_not_ask_a_disabled_source():
     simpmusic = AsyncMock(return_value=None)
     others = {source: AsyncMock(return_value=None) for source in ACTIVE_SOURCES}
     with patch.dict(SEARCH_FETCHERS, {**others, LyricSource.SIMPMUSIC: simpmusic}):
-        await lyrics_lookup.auto_for_party({"title": "Song", "artist": "Artist"})
+        await lyrics_lookup.auto_for_party(
+            {"title": "Song", "artist": "Artist"}, lookups_allowed.lyric_sources(None)
+        )
 
     simpmusic.assert_not_awaited()
     assert all(fetch.await_count == 1 for fetch in others.values())
@@ -345,7 +461,9 @@ def test_search_groups_results_by_source(client):
 
     assert r.status_code == 200
     data = r.json()
-    assert data["lrclib.net"] == [{"id": "1", "name": "Song", "source": "lrclib.net"}]
+    assert data["lrclib.net"] == [
+        {"id": "1", "name": "Song", "source": "lrclib.net", "hasWords": False}
+    ]
     assert data["NetEase"] == []
 
 
@@ -364,6 +482,31 @@ def test_search_respects_sources_param(client):
     assert "NetEase" not in r.json()
     lrclib_results.assert_awaited_once()
     netease_results.assert_not_awaited()
+
+
+async def test_search_asks_every_source_at_once():
+    """One that hangs must not keep the others from being asked. Each of the
+    two answers only once the other was asked, which one after another never
+    happens."""
+    asked = {LyricSource.LRCLIB: asyncio.Event(), LyricSource.NETEASE: asyncio.Event()}
+
+    def fetcher(own, other):
+        async def search(params):
+            asked[own].set()
+            await asyncio.wait_for(asked[other].wait(), 2)
+            if own is LyricSource.NETEASE:
+                raise RuntimeError("down")
+            return [{"artist": "A", "id": "1", "name": "S", "source": "lrclib", "_lyrics": "La"}]
+
+        return search
+
+    one, other = asked
+    params = {"name": "S", "artist": "A", "album": None, "duration": None}
+    with patch.dict(SEARCH_FETCHERS, {one: fetcher(one, other), other: fetcher(other, one)}):
+        results, reachable = await lyrics_lookup._do_search(params, [one, other])
+    assert [hit["id"] for hit in results[one.value]] == ["1"]
+    assert results[other.value] == []
+    assert reachable is False
 
 
 def test_search_reports_a_lookup_no_provider_answered_as_unavailable(client, caplog):
@@ -396,7 +539,9 @@ def test_search_still_answers_with_what_the_reachable_providers_found(client):
         r = client.get("/lyrics/search", params={"name": "Song", "sources": "lrclib.net,NetEase"})
 
     assert r.status_code == 200
-    assert r.json()["lrclib.net"] == [{"id": "1", "name": "Song", "source": "lrclib.net"}]
+    assert r.json()["lrclib.net"] == [
+        {"id": "1", "name": "Song", "source": "lrclib.net", "hasWords": False}
+    ]
     assert r.json()["NetEase"] == []
 
 
@@ -685,7 +830,9 @@ def test_search_keeps_internal_markers_out_of_its_answer(client):
     with patch.dict(SEARCH_FETCHERS, {LyricSource.LRCRED: found}):
         r = client.get("/lyrics/search", params={"name": "Song", "sources": "lrc.red"})
 
-    assert r.json()["lrc.red"] == [{"id": "ISRC1", "name": "Song", "source": "lrc.red"}]
+    assert r.json()["lrc.red"] == [
+        {"id": "ISRC1", "name": "Song", "source": "lrc.red", "hasWords": False}
+    ]
 
 
 def test_auto_returns_none_when_no_results(client):
@@ -840,6 +987,32 @@ def test_auto_passes_over_a_result_that_is_only_credits(client):
         )
 
     assert r.json()["id"] == "real"
+
+
+def test_auto_does_not_fetch_what_the_search_says_has_no_lyrics(client):
+    search_result = [
+        {
+            "artist": "Artist",
+            "id": str(i),
+            "isSync": False,
+            "name": "Song",
+            "source": "lrclib.net",
+            "_lyrics": None,
+        }
+        for i in range(3)
+    ]
+    get_fn = AsyncMock(return_value=None)
+    with (
+        patch.dict(SEARCH_FETCHERS, {LyricSource.LRCLIB: AsyncMock(return_value=search_result)}),
+        patch.dict(GET_FETCHERS, {LyricSource.LRCLIB: get_fn}),
+    ):
+        r = client.get(
+            "/lyrics/auto",
+            params={"name": "Song", "artist": "Artist", "sources": "lrclib.net"},
+        )
+
+    assert r.json() is None
+    get_fn.assert_not_awaited()
 
 
 def test_auto_returns_nothing_when_every_candidate_is_only_credits(client):
@@ -1064,15 +1237,15 @@ def test_auto_keeps_a_hit_even_when_another_provider_failed(client):
         ]
     )
     failing = AsyncMock(side_effect=RuntimeError("provider down"))
-    fetch = AsyncMock(return_value="[00:01.00] a line")
+    fetch = AsyncMock(return_value=_TIMED)
     params = {"name": "Song", "artist": "Artist", "sources": "lrclib.net,NetEase"}
 
     with (
         patch.dict(SEARCH_FETCHERS, {LyricSource.LRCLIB: found, LyricSource.NETEASE: failing}),
         patch.dict(GET_FETCHERS, {LyricSource.LRCLIB: fetch}),
     ):
-        assert client.get("/lyrics/auto", params=params).json()["lyrics"] == "[00:01.00] a line"
-        assert client.get("/lyrics/auto", params=params).json()["lyrics"] == "[00:01.00] a line"
+        assert client.get("/lyrics/auto", params=params).json()["lyrics"] == _CLEAN
+        assert client.get("/lyrics/auto", params=params).json()["lyrics"] == _CLEAN
 
     assert found.await_count == 1
 
@@ -1207,13 +1380,14 @@ async def test_first_sung_line_is_where_the_first_synced_words_are(lyrics, start
     others = {source: AsyncMock(return_value=None) for source in ACTIVE_SOURCES}
     with patch.dict(SEARCH_FETCHERS, {**others, LyricSource.LRCLIB: _found(lyrics)}):
         item = MixItem("s", 0, duration=200.0, artist="Artist", title="Song")
-        assert await lyrics_lookup.first_sung_line(item) == starts
+        assert await lyrics_lookup.first_sung_line(item, list(ACTIVE_SOURCES)) == starts
 
 
 async def test_first_sung_line_asks_nobody_without_artist_and_title():
     fetch = AsyncMock(return_value=None)
     with patch.dict(SEARCH_FETCHERS, {source: fetch for source in ACTIVE_SOURCES}):
-        assert await lyrics_lookup.first_sung_line(MixItem("s", 0, title="Song")) is None
+        item = MixItem("s", 0, title="Song")
+        assert await lyrics_lookup.first_sung_line(item, list(ACTIVE_SOURCES)) is None
     fetch.assert_not_awaited()
 
 
@@ -1224,17 +1398,61 @@ async def test_first_sung_line_asks_nobody_without_artist_and_title():
     ("found", "expected"),
     [
         (
-            {"lyrics": "[00:01.00] Hello"},
-            {"synced": True, "lines": [{"time": 1.0, "text": "Hello"}]},
+            {"lyrics": "[00:01.00] Hello", "source": "NetEase", "id": "1"},
+            {
+                "synced": True,
+                "lines": [{"time": 1.0, "text": "Hello"}],
+                "sheet": {"source": "NetEase", "id": "1"},
+            },
         ),
         ({"lyrics": "   "}, None),
         (None, None),
     ],
 )
 async def test_the_party_fallback_hands_out_lines_or_nothing(found, expected):
-    with patch.object(lyrics_lookup, "_lookup", AsyncMock(return_value=found)):
-        got = await lyrics_lookup.auto_for_party({"title": "Song", "artist": "Artist"})
+    with patch.object(lyrics_lookup, "auto", AsyncMock(return_value=found)):
+        got = await lyrics_lookup.auto_for_party(
+            {"title": "Song", "artist": "Artist"}, list(ACTIVE_SOURCES)
+        )
     assert got == expected
+
+
+async def test_a_song_asked_for_without_its_isrc_does_not_hide_what_that_finds():
+    hit = {"artist": "Artist", "id": "US1", "isSync": True, "name": "Song", "duration": 200}
+    hit |= {"source": "lrc.red", "_lyrics": "[00:01.00]hi", "_exact": True}
+    search = AsyncMock(side_effect=lambda params: [hit] if params.get("isrc") else None)
+    song = {"title": "Song", "artist": "Artist", "duration": 200}
+    sources = [LyricSource.LRCRED]
+    with patch.dict(SEARCH_FETCHERS, {LyricSource.LRCRED: search}):
+        assert await lyrics_lookup.auto_for_party(song, sources) is None
+        assert await lyrics_lookup.auto_for_party({**song, "isrc": ["US1"]}, sources)
+        # And the other way round it is shared.
+        assert await lyrics_lookup.auto_for_party(song, sources)
+    assert search.await_count == 2
+
+
+def _times(sheet: str) -> list[str]:
+    return [line[:11] for line in sheet.splitlines()]
+
+
+def test_a_pause_waits_for_every_line_still_running():
+    lines = [(10_000, 15_000, [(10_000, "one")]), (14_000, 20_000, [(14_000, "two")])]
+    sheet = with_timed_words("[00:10.00]one\n[00:13.00]\n[00:14.00]two", lines)
+    assert _times(sheet) == ["[00:10.000]", "[00:14.000]", "[00:20.000]"]
+
+
+@pytest.mark.parametrize(
+    ("text", "words", "spaced"),
+    [
+        ("I don\u2019t know", ["I", "don't", "know"], "I don\u2019t know"),
+        ("I do not know", ["I", "dunno"], "I dunno"),
+        ("I don't", ["I ", "dunno"], "I dunno"),
+        ("\u6211\u4e0d\u77e5\u9053", ["\u6211", "\u77e5", "\u4e0d"], "\u6211\u77e5\u4e0d"),
+    ],
+)
+def test_words_that_are_not_quite_the_lines_keep_their_spaces(text, words, spaced):
+    found = spaced_as_in(text, list(enumerate(words)))
+    assert "".join(word for _, word in found).strip() == spaced
 
 
 async def test_a_lookup_that_breaks_is_unavailable_and_asked_again_next_time():
@@ -1244,3 +1462,441 @@ async def test_a_lookup_that_breaks_is_unavailable_and_asked_again_next_time():
     assert first is lyrics_lookup.UNAVAILABLE
     assert await lyrics_lookup._lookup(key, produce) == {"lyrics": "x"}
     assert produce.await_count == 2
+
+
+# ── The timing of single words ─────────────────────────────────────────────
+
+_TIMED = "[00:06.05]<00:06.05>Hello, <00:08.90>it's <00:09.24>me <00:10.34>\n[00:12.00]One\n[00:15.00]Two"
+_CLEAN = "[00:06.05]Hello, it's me\n[00:12.00]One\n[00:15.00]Two"
+_LINES_ONLY = "[00:06.00]Hello, it's me\n[00:09.00]A line more\n[00:12.20]one!\n[00:15.00]Two"
+
+
+@pytest.mark.parametrize(
+    ("sheet", "expected"),
+    [
+        (_TIMED, True),
+        (_CLEAN, False),
+        ("[00:06.05]<00:06.05>Hello, it's me <00:10.34>", False),
+        ("[00:06.05]<00:06.05>\n[00:07.05]<00:07.05>", False),
+        ("I <3 you <3", False),
+        (None, False),
+    ],
+)
+def test_has_word_timing_needs_two_timed_words_in_a_line(sheet, expected):
+    assert has_word_timing(sheet) is expected
+
+
+def test_has_word_timing_is_quick_with_an_endless_line():
+    # From outside, and read on the event loop: seconds here held up a cast.
+    sheet = "[00:01.00]<00:01.00>" + "a " * 100_000
+    started = time.perf_counter()
+    assert not has_word_timing(sheet)
+    assert time.perf_counter() - started < 1
+
+
+def test_without_word_timing_leaves_an_ordinary_sheet_exactly_as_it_is():
+    sheet = " I <3 you \r\n[00:01.00] padded "
+    assert without_word_timing(sheet) == sheet
+
+
+def test_words_are_never_read_from_the_marks():
+    assert parse_lyrics(_TIMED) == parse_lyrics(_CLEAN)
+    assert not has_sung_lines("[00:06.05]<00:06.05> <00:10.34>")
+
+
+def _hit(source: str, **fields) -> dict:
+    synced = None if source == "lrc.red" else True
+    return {
+        "artist": "Artist",
+        "id": source,
+        "isSync": synced,
+        "name": "Song",
+        "source": source,
+        "duration": 200,
+        **fields,
+    }
+
+
+class TestWordTiming:
+    """/auto with lrclib's match in front and lrc.red beside it."""
+
+    @pytest.fixture
+    def providers(self):
+        """The hits either one finds, and the mocks they are asked through."""
+        hits = {
+            LyricSource.LRCLIB: [_hit("lrclib.net", _lyrics=_LINES_ONLY)],
+            LyricSource.LRCRED: [_hit("lrc.red")],
+        }
+        search = {source: AsyncMock(return_value=found) for source, found in hits.items()}
+        fetch = AsyncMock(return_value=_TIMED)
+        with (
+            patch.dict(SEARCH_FETCHERS, search),
+            patch.dict(GET_FETCHERS, {LyricSource.LRCRED: fetch}),
+        ):
+            yield {"hits": hits, "search": search, "fetch": fetch}
+
+    @staticmethod
+    def _auto(client, **params) -> dict:
+        song = {"name": "Song", "artist": "Artist", "duration": 200}
+        return client.get(
+            "/lyrics/auto", params={**song, "sources": "lrclib.net,lrc.red", **params}
+        ).json()
+
+    def test_an_equally_good_sheet_with_timed_words_wins(self, client, providers):
+        found = self._auto(client, words=True)
+        assert (found["source"], found["lyrics"]) == ("lrc.red", _TIMED)
+
+    def test_only_for_whoever_asked_for_words(self, client, providers):
+        found = self._auto(client)
+        assert (found["source"], found["lyrics"]) == ("lrclib.net", _LINES_ONLY)
+        providers["fetch"].assert_not_awaited()
+
+    def test_asking_both_ways_searches_the_providers_once(self, client, providers):
+        for words in (False, True, False, True):
+            assert has_word_timing(self._auto(client, words=words)["lyrics"]) is words
+        assert [m.await_count for m in providers["search"].values()] == [1, 1]
+        providers["fetch"].assert_awaited_once()
+
+    def test_the_best_match_itself_keeps_its_marks_only_on_request(self, client, providers):
+        providers["hits"][LyricSource.LRCLIB].clear()
+        assert self._auto(client)["lyrics"] == _CLEAN
+        assert self._auto(client, words=True)["lyrics"] == _TIMED
+        providers["fetch"].assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "worse",
+        [
+            {"duration": 230},
+            {"duration": None},
+            {"name": "Another one"},
+            {"artist": "Somebody else"},
+        ],
+    )
+    def test_a_worse_match_does_not_win_by_its_words(self, client, providers, worse):
+        providers["hits"][LyricSource.LRCRED][0].update(worse)
+        assert self._auto(client, words=True)["source"] == "lrclib.net"
+        providers["fetch"].assert_not_awaited()
+
+    @pytest.mark.parametrize("as_named", [{"name": "Song!"}, {"artist": "Artiste"}])
+    def test_the_lines_decide_rather_than_how_the_title_is_written(
+        self, client, providers, as_named
+    ):
+        providers["hits"][LyricSource.LRCRED][0].update(as_named)
+        assert self._auto(client, words=True)["source"] == "lrc.red"
+
+    def test_the_second_hit_may_be_the_one_with_word_times(self, client, providers):
+        providers["hits"][LyricSource.LRCRED][:] = [
+            _hit("lrc.red", id="lines", _lyrics=_CLEAN),
+            _hit("lrc.red", id="words", _lyrics=_TIMED),
+        ]
+        assert self._auto(client, words=True)["id"] == "words"
+        assert self._instead(client, _LINES_ONLY).json()["id"] == "words"
+
+    def test_word_times_are_looked_for_again_after_an_outage(self, client, providers):
+        search = providers["search"][LyricSource.LRCRED]
+        search.side_effect = OSError("down")
+        assert self._auto(client, words=True)["source"] == "lrclib.net"
+        search.side_effect = None
+        assert self._auto(client, words=True)["source"] == "lrc.red"
+
+    def test_two_wrong_lengths_are_not_equally_good(self, client, providers):
+        for found in providers["hits"].values():
+            found[0]["duration"] = 260
+        assert self._auto(client, words=True)["source"] == "lrclib.net"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [{"return_value": _CLEAN}, {"return_value": None}, {"side_effect": OSError("down")}],
+    )
+    def test_the_best_match_stands_where_the_other_has_no_words(self, client, providers, answer):
+        providers["fetch"].configure_mock(**answer)
+        found = self._auto(client, words=True)
+        assert (found["source"], found["lyrics"]) == ("lrclib.net", _LINES_ONLY)
+
+    @pytest.mark.parametrize(
+        "lines",
+        [
+            pytest.param(_LINES_ONLY.replace("[00:", "[01:"), id="another version"),
+            pytest.param("[00:06.00]Hallo\n[00:12.00]Eins\n[00:15.00]Zwei", id="other words"),
+        ],
+    )
+    def test_words_timed_for_something_else_are_not_taken(self, client, providers, lines):
+        providers["hits"][LyricSource.LRCLIB][0]["_lyrics"] = lines
+        assert self._auto(client, words=True)["source"] == "lrclib.net"
+        providers["fetch"].assert_awaited_once()
+
+    @pytest.mark.parametrize("down", ["search", "fetch"])
+    def test_an_outage_is_told_from_there_being_no_word_times(self, client, providers, down):
+        mock = providers[down]
+        mock = mock[LyricSource.LRCRED] if down == "search" else mock
+        mock.side_effect = OSError("down")
+        assert self._auto(client, words=True)["wordsUnknown"] is True
+        mock.side_effect = None
+        providers["hits"][LyricSource.LRCRED].clear()
+        reset_cache()
+        assert self._auto(client, words=True)["wordsUnknown"] is False
+
+    @staticmethod
+    def _instead(client, theirs, **params):
+        song = {"name": "Song", "artist": "Artist", "duration": 200, "source": "NetEase", "id": "7"}
+        fetch = AsyncMock(**theirs) if isinstance(theirs, dict) else AsyncMock(return_value=theirs)
+        with patch.dict(GET_FETCHERS, {LyricSource.NETEASE: fetch}):
+            return client.get(
+                "/lyrics/words-instead",
+                params={**song, "sources": "lrclib.net,lrc.red", **params},
+            )
+
+    @pytest.mark.parametrize("best", [True, False])
+    def test_a_sheet_somebody_has_gives_way_to_one_with_words(self, client, providers, best):
+        """Whether or not that is today's best match anyway."""
+        if best:
+            providers["hits"][LyricSource.LRCLIB].clear()
+        found = self._instead(client, _LINES_ONLY).json()
+        assert (found["source"], found["lyrics"]) == ("lrc.red", _TIMED)
+
+    @pytest.mark.parametrize(
+        "theirs",
+        [
+            pytest.param(_LINES_ONLY.replace("[00:", "[01:"), id="another version"),
+            pytest.param("Just other words", id="without times, another song"),
+            pytest.param(None, id="gone"),
+        ],
+    )
+    def test_a_sheet_somebody_has_is_the_one_compared(self, client, providers, theirs):
+        assert self._instead(client, theirs).json() is None
+
+    @pytest.mark.parametrize("words", [True, False])
+    def test_a_sheet_without_times_gives_way_to_any_that_has_them(self, client, providers, words):
+        if not words:
+            providers["hits"][LyricSource.LRCRED].clear()
+        plain = "Hello, it's me\nA line more\nOne\nTwo"
+        found = self._instead(client, plain).json()
+        assert found["lyrics"] == (_TIMED if words else _LINES_ONLY)
+
+    def test_lines_give_way_to_words_only(self, client, providers):
+        providers["hits"][LyricSource.LRCRED].clear()
+        assert self._instead(client, _LINES_ONLY).json() is None
+
+    @pytest.mark.parametrize("best", [True, False])
+    def test_a_length_not_known_to_fit_replaces_nothing(self, client, providers, best):
+        for found in providers["hits"].values():
+            found[0]["duration"] = None
+        if best:
+            providers["hits"][LyricSource.LRCLIB].clear()
+        assert self._instead(client, _LINES_ONLY).json() is None
+
+    @pytest.mark.parametrize("down", ["search", "fetch", "theirs"])
+    def test_an_outage_leaves_open_whether_a_sheet_gives_way(self, client, providers, down):
+        theirs = _LINES_ONLY
+        if down == "theirs":
+            theirs = {"side_effect": OSError("down")}
+        elif down == "fetch":
+            providers["fetch"].side_effect = OSError("down")
+        else:
+            providers["search"][LyricSource.LRCRED].side_effect = OSError("down")
+        assert self._instead(client, theirs).status_code == 503
+
+    def test_a_sheet_that_came_with_the_search_is_not_fetched(self, client, providers):
+        providers["hits"][LyricSource.LRCRED][0]["_lyrics"] = _TIMED
+        assert self._auto(client, words=True)["lyrics"] == _TIMED
+        providers["fetch"].assert_not_awaited()
+
+    def test_a_sheet_by_its_id_has_marks_only_on_request(self, client, providers):
+        params = {"source": "lrc.red", "id": "X"}
+        assert client.get("/lyrics/by-remote-id", params=params).json() == _CLEAN
+        timed = client.get("/lyrics/by-remote-id", params={**params, "words": True})
+        assert timed.json() == _TIMED
+        providers["fetch"].assert_awaited_once()
+
+    def test_the_search_says_which_candidates_time_their_words(self, client, providers):
+        found = client.get(
+            "/lyrics/search", params={"name": "Song", "sources": "lrclib.net,lrc.red"}
+        ).json()
+        assert found["lrclib.net"][0]["hasWords"] is False
+        assert found["lrc.red"][0]["hasWords"] is True
+        assert "_lyrics" not in found["lrc.red"][0]
+
+    async def test_internal_users_see_no_marks(self, providers):
+        providers["hits"][LyricSource.LRCLIB].clear()
+        sources = [LyricSource.LRCRED]
+        lines = parse_lyrics(_CLEAN)[1]
+        song = {"title": "Song", "artist": "Artist", "duration": 200}
+        assert (await lyrics_lookup.auto_for_party(song, sources))["lines"] == lines
+        sheet = {"source": "lrc.red", "id": "X", "picked": True}
+        assert (await lyrics_lookup.sheet_for_apps(sheet, sources))["lines"] == lines
+
+
+class TestWhoseWordTimes:
+    """Several sources time the words of a song."""
+
+    @pytest.fixture
+    def ask(self, client):
+        def run(path="auto", best=_LINES_ONLY, **sheets) -> dict:
+            names = {"red": "lrc.red", "netease": "NetEase", "lastwave": "Lastwave"}
+            hits = {LyricSource.LRCLIB: [_hit("lrclib.net", _lyrics=best)]}
+            if "lrclib" in sheets:
+                second = _hit("lrclib.net", id="second", _lyrics=sheets.pop("lrclib"))
+                hits[LyricSource.LRCLIB].append(second)
+            for name, sheet in sheets.items():
+                source = LyricSource(names[name])
+                hits[source] = [_hit(source.value, isSync=None, _lyrics=sheet)]
+            search = {s: AsyncMock(return_value=hits.get(s)) for s in SEARCH_FETCHERS}
+            own = AsyncMock(return_value=best)
+            with (
+                patch.dict(SEARCH_FETCHERS, search),
+                patch.dict(GET_FETCHERS, {LyricSource.LRCLIB: own}),
+            ):
+                return client.get(
+                    f"/lyrics/{path}",
+                    params={
+                        "name": "Song",
+                        "artist": "Artist",
+                        "duration": 200,
+                        "words": True,
+                        "source": "lrclib.net",
+                        "id": "lrclib.net",
+                    },
+                ).json()
+
+        return run
+
+    OFF = _TIMED.replace("[00:", "[01:").replace("<00:", "<01:")
+
+    @pytest.mark.parametrize("best", [_LINES_ONLY, _TIMED])
+    def test_the_most_precise_source_wins(self, ask, best):
+        every = {"red": _TIMED, "netease": _TIMED, "lastwave": _TIMED, "lrclib": _TIMED}
+        assert ask(best=best, **every)["source"] == "lrc.red"
+        reset_cache()
+        del every["red"]
+        assert ask(best=best, **every)["source"] == "NetEase"
+
+    def test_the_least_precise_is_better_than_none(self, ask):
+        found = ask(red=_LINES_ONLY, lrclib=_TIMED)
+        assert (found["id"], found["lyrics"]) == ("second", _TIMED)
+
+    def test_the_best_match_keeps_its_own_when_no_better_one_fits(self, ask):
+        assert ask(best=_TIMED, red=self.OFF)["source"] == "lrclib.net"
+        reset_cache()
+        assert ask("words-instead", best=_TIMED, red=self.OFF)["lyrics"] == _TIMED
+
+    def test_two_that_agree_outvote_the_best_match(self, ask):
+        found = ask(red=self.OFF, netease=self.OFF)
+        assert (found["source"], found["lyrics"]) == ("lrc.red", self.OFF)
+
+    def test_two_of_the_same_origin_do_not(self, ask):
+        assert ask(lastwave=self.OFF, lrclib=self.OFF)["id"] == "lrclib.net"
+
+    def test_a_sheet_that_has_words_by_now_is_the_one_to_take(self, ask):
+        """By somebody who got it from a Beacon that did not read them."""
+        found = ask("words-instead", best=_TIMED, lastwave=_TIMED)
+        assert (found["source"], found["id"]) == ("lrclib.net", "lrclib.net")
+        reset_cache()
+        assert ask("words-instead", best=_TIMED, red=_TIMED)["source"] == "lrc.red"
+
+
+class TestTimesBeforeNone:
+    """lrclib has the song without times, NetEase does not say whether it has."""
+
+    PLAIN = "Hello, it's me\nA line more\nOne\nTwo"
+
+    @pytest.fixture
+    def sheets(self):
+        return {"n1": _LINES_ONLY}
+
+    @pytest.fixture
+    def auto(self, client, sheets):
+        async def fetch(song_id: str) -> str | None:
+            self.asked.append(song_id)
+            if isinstance(sheets[song_id], Exception):
+                raise sheets[song_id]
+            return sheets[song_id]
+
+        def run(*hits: dict, **plain) -> dict:
+            found = {
+                LyricSource.LRCLIB: [
+                    _hit("lrclib.net", **{"isSync": False, "_lyrics": self.PLAIN, **plain})
+                ],
+                LyricSource.NETEASE: [_hit("NetEase", **{"isSync": None, **hit}) for hit in hits],
+            }
+            search = {source: AsyncMock(return_value=found[source]) for source in found}
+            with (
+                patch.dict(SEARCH_FETCHERS, search),
+                patch.dict(GET_FETCHERS, {LyricSource.NETEASE: fetch}),
+            ):
+                return client.get(
+                    "/lyrics/auto",
+                    params={
+                        "name": "Song",
+                        "artist": "Artist",
+                        "duration": 200,
+                        "sources": "lrclib.net,NetEase",
+                        "words": True,
+                    },
+                ).json()
+
+        self.asked: list[str] = []
+        return run
+
+    def test_one_that_turns_out_timed_wins(self, auto):
+        assert auto({"id": "n1"})["lyrics"] == _LINES_ONLY
+
+    def test_it_is_looked_for_past_one_that_is_not(self, auto, sheets):
+        sheets.update(n0="Hello", n2=None)
+        assert auto({"id": "n0"}, {"id": "n2"}, {"id": "n1"})["lyrics"] == _LINES_ONLY
+
+    def test_without_any_the_best_match_stands(self, auto, sheets):
+        sheets["n1"] = "Hello"
+        found = auto({"id": "n1"})
+        assert (found["source"], found["wordsUnknown"]) == ("lrclib.net", False)
+
+    @pytest.mark.parametrize("duration", [260, None])
+    def test_the_length_still_comes_first(self, auto, duration):
+        assert auto({"id": "n1", "duration": duration})["source"] == "lrclib.net"
+        assert self.asked == []
+
+    @pytest.mark.parametrize(("same", "source"), [(True, "NetEase"), (False, "lrclib.net")])
+    def test_a_title_less_close_has_to_have_the_same_lines(self, auto, sheets, same, source):
+        if not same:
+            sheets["n1"] = "[00:01.00]Quite\n[00:02.00]another\n[00:03.00]song"
+        assert auto({"id": "n1", "name": "Song 2"})["source"] == source
+
+    def test_an_outage_leaves_it_open(self, auto, sheets):
+        sheets["n1"] = OSError("down")
+        found = auto({"id": "n1"})
+        assert (found["source"], found["wordsUnknown"]) == ("lrclib.net", True)
+        sheets["n1"] = _LINES_ONLY
+        assert auto({"id": "n1"})["source"] == "NetEase"
+
+    def test_only_so_many_are_asked_for(self, auto, sheets):
+        sheets.update({f"p{i}": "Hello" for i in range(9)})
+        auto(*({"id": f"p{i}"} for i in range(9)))
+        assert len(self.asked) == 5
+
+    def test_nobody_is_asked_beside_one_with_times(self, auto):
+        plain = {"isSync": True, "_lyrics": _LINES_ONLY}
+        assert auto({"id": "n1", "_times_words": False}, **plain)["source"] == "lrclib.net"
+        assert self.asked == []
+
+
+# ── the corrections of a linked server (core/server_link.py) ──────────────
+
+
+def test_a_pull_keeps_corrections_made_while_the_server_was_asked(monkeypatch):
+    """The answer may be from before both the one sent meanwhile (s1) and the
+    one made meanwhile (s2)."""
+    link = {"url": "http://server", "key": "k", "pending_lyrics_offsets": {"s1": 1.0}}
+    sheet = {"source": "NetEase", "id": "1"}
+
+    def answer(*args, **kwargs):
+        link["pending_lyrics_offsets"] = {"s2": 2.0}
+        return {"offsets": {"s1": 9.0, "s2": 9.0, "s3": 3.0}, "sheets": {"s2": sheet, "s3": sheet}}
+
+    monkeypatch.setattr(server_link, "_read", lambda: dict(link))
+    monkeypatch.setattr(server_link, "_account_of", lambda link: "alice")
+    monkeypatch.setattr(server_link, "_note_answered", lambda: None)
+    monkeypatch.setattr(server_link, "_call", answer)
+
+    offsets, sheets = server_link.pull_lyrics_offsets("alice")
+
+    assert offsets == {"s1": 1.0, "s2": 2.0, "s3": 3.0}
+    assert sheets == {"s3": sheet}

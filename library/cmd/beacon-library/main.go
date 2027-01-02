@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,17 +26,23 @@ import (
 	"github.com/mihaitom/beacon/library/internal/backup"
 	"github.com/mihaitom/beacon/library/internal/datadir"
 	"github.com/mihaitom/beacon/library/internal/duplicates"
+	"github.com/mihaitom/beacon/library/internal/importing"
 	"github.com/mihaitom/beacon/library/internal/logfmt"
 	"github.com/mihaitom/beacon/library/internal/loudness"
 	"github.com/mihaitom/beacon/library/internal/measure"
 	"github.com/mihaitom/beacon/library/internal/metrics"
 	"github.com/mihaitom/beacon/library/internal/ondisk"
+	"github.com/mihaitom/beacon/library/internal/onlinelyrics"
 	"github.com/mihaitom/beacon/library/internal/playreport"
 	"github.com/mihaitom/beacon/library/internal/scanner"
 	"github.com/mihaitom/beacon/library/internal/scrobbling"
 	"github.com/mihaitom/beacon/library/internal/similar"
+	"github.com/mihaitom/beacon/library/internal/sorting"
+	"github.com/mihaitom/beacon/library/internal/soundcheck"
 	"github.com/mihaitom/beacon/library/internal/store"
 	"github.com/mihaitom/beacon/library/internal/subsonic"
+	"github.com/mihaitom/beacon/library/internal/tagbulk"
+	"github.com/mihaitom/beacon/library/internal/tagging"
 	"github.com/mihaitom/beacon/library/internal/tagwrite"
 	"github.com/mihaitom/beacon/library/internal/takein"
 	"github.com/mihaitom/beacon/library/internal/trash"
@@ -57,10 +64,12 @@ const measureWorkers = 2
 
 type config struct {
 	musicFolder string
-	dataDir     string
-	address     string
-	logFile     string
-	debug       bool
+	// importFolder is used when it is there: in the image, when mounted.
+	importFolder string
+	dataDir      string
+	address      string
+	logFile      string
+	debug        bool
 	// connect is connect's address, playsToken the token for handing it
 	// other apps' plays; without both, they are only counted here.
 	connect    string
@@ -93,6 +102,7 @@ func loadConfig(args []string) (config, error) {
 	flags := flag.NewFlagSet("beacon-library", flag.ContinueOnError)
 	c := config{}
 	flags.StringVar(&c.musicFolder, "music", "/music", "the folder libraries are made from")
+	flags.StringVar(&c.importFolder, "import", "/import", "the folder albums are taken in from; there is none if it does not exist")
 	flags.StringVar(&c.dataDir, "data", dataDirDefault(), "Beacon's data folder; the library's files are in library/ in it")
 	// 127.0.0.1 only by default: Beacon runs on the host network for
 	// casting, and the library is reached through nginx and connect, never
@@ -179,6 +189,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	limitMemory()
+	profileMemory(ctx, filepath.Dir(data.Database()), log)
 	st, err := store.Open(ctx, data.Database())
 	if err != nil {
 		return err
@@ -202,17 +214,9 @@ func run() error {
 		return err
 	}
 
-	// Before the scan, so it reads the files as they are meant to be. A
-	// write in a library out of reach waits for the next measuring.
-	libs, err := st.Libraries(ctx)
-	if err != nil {
-		return err
-	}
-	roots := make([]string, len(libs))
-	for i, l := range libs {
-		roots[i] = l.Path
-	}
-	if err := tagwrite.Recover(ctx, st.Journal(), roots); err != nil {
+	// Before the scan, so it reads the files as they are meant to be. What
+	// cannot be finished now is tried again every hour.
+	if err := finishWrites(ctx, st); err != nil {
 		log.Warn("finishing interrupted tag writes", "err", err)
 	}
 
@@ -228,6 +232,7 @@ func run() error {
 	if cfg.connect != "" && cfg.playsToken != "" {
 		lookups.Fanart = similar.NewFanart(cfg.connect, cfg.playsToken)
 		go lookups.RunPictures(ctx)
+		go lookups.RunNotes(ctx)
 	}
 	go lookups.Run(ctx)
 	api := subsonic.New(st, sc, covers, version, logfmt.Named(log, "lib.rest")).WithSimilar(lookups)
@@ -240,6 +245,7 @@ func run() error {
 		go toConnect.Run(ctx)
 		// AudioMuse's address and key are set in Beacon, connect lends them.
 		api.WithSonic(audiomuse.New(cfg.connect, cfg.playsToken, st.SongTitle, logfmt.Named(log, "lib.audiomuse")))
+		api.WithLyrics(onlinelyrics.New(cfg.connect, cfg.playsToken))
 	}
 	api.OnPlays(func(fromBeacon bool) {
 		scrobbler.Wake()
@@ -253,8 +259,15 @@ func run() error {
 		measure.Config{FFmpeg: loudness.FFmpeg(), Workers: measureWorkers}, logfmt.Named(log, "lib.measure"))
 	// Changes in local folders are scanned seconds after they settle; the
 	// hourly scan finds the rest, network shares above all. Neither while
-	// measuring (unlessMeasuring).
-	measuringNow := func() bool { return measuring.Status().Running }
+	// measuring or writing many albums, which would wait for each scan
+	// (unlessMeasuring); a paused measuring holds none up.
+	var bulk atomic.Pointer[tagbulk.Job]
+	var sorter atomic.Pointer[sorting.Job]
+	measuringNow := func() bool {
+		b := bulk.Load()
+		s := sorter.Load()
+		return measuring.Status().AtWork() || (b != nil && b.Writing()) || (s != nil && s.Writing())
+	}
 	watcher := startWatcher(ctx, log, unlessMeasuring(measuringNow, func() { sc.StartAgain(ctx) }))
 	rewatch := func() { go watcher.watchLibraries(ctx, st) }
 	// Started by the admin only. Fingerprints come from the bundled
@@ -274,7 +287,7 @@ func run() error {
 	// After resolving duplicates: once the admin has stopped for a minute,
 	// as a scan refuses the next decision while it runs; and like the
 	// watcher's, not while measuring, which would wait for it album by album.
-	scanSoon := debounce(time.Minute, func() bool { return !measuring.Status().Running }, func() {
+	scanSoon := debounce(time.Minute, func() bool { return !measuringNow() }, func() {
 		sc.StartAgain(ctx)
 		rewatch()
 	})
@@ -296,7 +309,43 @@ func run() error {
 	if taking.Available() {
 		go taking.Run(ctx)
 	}
-	own := ownapi.New(ctx, api, st, measuring, version, logfmt.Named(log, "lib.api")).WithDuplicates(dupes).WithTrash(trashJob).WithTakeIn(taking).WithScrobbling(scrobbler.Client).OnSettingsChanged(lookups.Wake).WithSetup(ownapi.Setup{
+	// Tags edited by the admin; a change can be taken back for 30 days.
+	tagJob := tagging.New(st, sc, data.TagCovers(), logfmt.Named(log, "lib.tags"))
+	if err := tagJob.Recover(ctx); err != nil {
+		log.Error("interrupted tag changes not settled", "err", err)
+	}
+	go tagJob.ForgetDaily(ctx)
+	// Albums waiting in the import folder, taken in when the admin says so.
+	var matcher importing.Matcher
+	if cfg.connect != "" && cfg.playsToken != "" {
+		matcher = importing.NewConnect(cfg.connect, cfg.playsToken)
+	}
+	var own *ownapi.Server
+	imports := importing.New(cfg.importFolder, st, tagJob, matcher, func() {
+		sc.StartAgain(ctx)
+		rewatch()
+	}, func() time.Time { return sc.Status().LastScan }, logfmt.Named(log, "lib.import")).
+		WithCopies(dupes, func(f func() error) error { return own.ImportGuard(f) })
+	// Many albums tagged at once; after tagJob.Recover, which settles what
+	// a stop cut off.
+	many := tagbulk.New(st, tagJob, matcher, logfmt.Named(log, "lib.tags"))
+	if err := many.Load(ctx); err != nil {
+		log.Error("the albums being tagged are not taken up again", "err", err)
+	}
+	bulk.Store(many)
+	// An artist's songs put onto the albums they belong on.
+	var places sorting.Sorter
+	if cfg.connect != "" && cfg.playsToken != "" {
+		places = sorting.Connect{Connect: importing.NewConnect(cfg.connect, cfg.playsToken)}
+	}
+	sorted := sorting.New(st, tagJob, places, logfmt.Named(log, "lib.tags"))
+	if err := sorted.Load(ctx); err != nil {
+		log.Error("the sorting of an artist's songs is not taken up again", "err", err)
+	}
+	sorter.Store(sorted)
+	// Writes into no file, so nothing has to wait for it.
+	sounds := soundcheck.New(st, matcher, logfmt.Named(log, "lib.sound"))
+	own = ownapi.New(ctx, api, st, measuring, version, logfmt.Named(log, "lib.api")).WithDuplicates(dupes).WithTrash(trashJob).WithTakeIn(taking).WithTagging(tagJob).WithTagBulk(many).WithSorting(sorted).WithSoundCheck(sounds).WithImport(imports).WithScrobbling(scrobbler.Client).OnSettingsChanged(lookups.Wake).WithSetup(ownapi.Setup{
 		MusicRoot: cfg.musicFolder,
 		StartScan: func() {
 			sc.StartAgain(ctx)
@@ -304,11 +353,21 @@ func run() error {
 		},
 		ScanSoon:    scanSoon,
 		Unavailable: sc.Unavailable,
+		Scanning:    func() bool { return sc.Status().Scanning },
+		Scans:       sc.Tasks,
 		WhileIdle: func(f func() error) error {
-			defer rewatch()
-			return sc.WhileIdle(ctx, f)
+			return sc.WhileIdle(ctx, func() error {
+				defer rewatch()
+				return f()
+			})
+		},
+		Settle: func() {
+			if err := settleFiles(ctx, st, tagJob); err != nil && ctx.Err() == nil {
+				log.Warn("interrupted tag writes not finished yet, trying again later", "err", err)
+			}
 		},
 	})
+	go imports.Run(ctx)
 
 	mux := http.NewServeMux()
 	mux.Handle("/rest/", api.Handler())
@@ -331,6 +390,10 @@ func run() error {
 
 	sc.Start(ctx)
 	rewatch()
+	// After the first scan has started, which it would keep out for hours.
+	go many.Run(ctx)
+	go sorted.Run(ctx)
+	go sounds.Run(ctx)
 	// After the first scan has started: emptying first would have it
 	// refused, and the scan would wait for the next hour. Refused now
 	// by the scan, emptying tries again later.
@@ -348,6 +411,22 @@ func run() error {
 				return errors.Join(f(), held)
 			})
 		})
+	})
+	go every(ctx, recoverEvery, func() {
+		if left, err := writesLeft(ctx, st, tagJob); err != nil || !left {
+			return
+		}
+		err := dupes.Decide(func() error {
+			return sc.WhileIdle(ctx, func() error {
+				defer rewatch()
+				return measuring.Aside(func() error {
+					return settleFiles(ctx, st, tagJob)
+				})
+			})
+		})
+		if err != nil && ctx.Err() == nil {
+			log.Info("interrupted tag writes not finished yet, trying again later", "err", err)
+		}
 	})
 	go every(ctx, scanEvery, unlessMeasuring(measuringNow, func() { sc.Start(ctx) }))
 	backups := &backup.Backups{Dir: data.Backups(), KeyFile: data.Key(), Store: st, Log: logfmt.Named(log, "lib.backup")}
@@ -558,4 +637,39 @@ func modelTotals(st *store.Store) metrics.Totals {
 		}
 		return map[string]int{"media": songs, "album": albums, "artist": artists, "user": len(users)}, nil
 	}
+}
+
+// recoverEvery is how often writes are tried again that could not be
+// finished: a file was in use, or its library out of reach.
+const recoverEvery = time.Hour
+
+// finishWrites finishes or undoes writes into music files that were cut off.
+// Nothing else may be writing.
+func finishWrites(ctx context.Context, st *store.Store) error {
+	libs, err := st.Libraries(ctx)
+	if err != nil {
+		return err
+	}
+	roots := make([]string, len(libs))
+	for i, l := range libs {
+		roots[i] = l.Path
+	}
+	return tagwrite.Recover(ctx, st.Journal(), roots)
+}
+
+// writesLeft: there is something to finish, or a change is being written.
+func writesLeft(ctx context.Context, st *store.Store, tagJob *tagging.Job) (bool, error) {
+	pending, err := st.Journal().Pending(ctx)
+	if err != nil || len(pending) > 0 {
+		return true, err
+	}
+	return tagJob.Unsettled(ctx)
+}
+
+// settleFiles finishes what is left, if anything. Nothing else may be writing.
+func settleFiles(ctx context.Context, st *store.Store, tagJob *tagging.Job) error {
+	if left, err := writesLeft(ctx, st, tagJob); err != nil || !left {
+		return err
+	}
+	return errors.Join(finishWrites(ctx, st), tagJob.Recover(ctx))
 }

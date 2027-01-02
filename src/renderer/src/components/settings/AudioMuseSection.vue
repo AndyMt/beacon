@@ -27,6 +27,7 @@
             class="audiomuse-row__field"
             @keyup.enter="save"
           />
+          <setting-scopes :items="scopeItems" part="url" />
         </div>
 
         <div class="audiomuse-row">
@@ -46,6 +47,7 @@
             @keyup.enter="save"
           />
           <quality-tips :lines="[$t('settings.audiomuseStep1'), $t('settings.audiomuseStep2')]" />
+          <setting-scopes :items="scopeItems" part="key" />
         </div>
 
         <div class="audiomuse-actions">
@@ -86,6 +88,7 @@ import {
   type AudioMuseReason,
   type AudioMuseSettings,
 } from '@/services/connect/audiomuse'
+import { detailOf } from '@/services/connect/errorMessage'
 import { useAudioMuseStore } from '@/stores/audiomuse'
 import QualityTips from './QualityTips.vue'
 import SettingScopes, { type ScopeItem } from './SettingScopes.vue'
@@ -120,10 +123,8 @@ export default {
     scopeItems(): ScopeItem[] {
       const settings = this.settings
       return [
-        {
-          scope: 'everyone',
-          lent: !!settings && (settings.urlFromServer || settings.key.fromServer),
-        },
+        { id: 'url', scope: 'everyone', lent: !!settings?.urlFromServer },
+        { id: 'key', scope: 'everyone', lent: !!settings?.key.fromServer },
       ]
     },
     audiomuse() {
@@ -215,7 +216,11 @@ export default {
         this.$emitter.emit('toast', {
           level: 'error',
           title,
-          message: this.$t('settings.audiomuseFailed'),
+          message: this.$t(
+            detailOf(error) === 'key_required'
+              ? 'settings.audiomuseKeyRequired'
+              : 'settings.audiomuseFailed',
+          ),
         })
         console.error('[settings] Failed to store the AudioMuse settings:', error)
       } finally {

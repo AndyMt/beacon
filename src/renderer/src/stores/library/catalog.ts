@@ -16,12 +16,20 @@ import {
   songPageSize,
   withRetry,
 } from '@/services/library/catalogFetch'
-import { artistNameKey, creditsArtist } from '@/services/artistCredits'
-import { entriesOf, mergeArtist } from '@/services/library/mergeArtists'
+import {
+  artistNameKey,
+  creditedId,
+  creditsArtist,
+  isVariousArtists,
+} from '@/services/artistCredits'
+import { entriesOf, mergeArtist, type Namesakes } from '@/services/library/mergeArtists'
 import { hasMain, mergeAlbumLists, type AlbumListType } from '@/services/library/mergeServers'
 import { pickRediscoverSongs } from '@/services/library/rediscover'
 import { sameItems } from '@/services/library/sameItems'
 import { serverOf } from '@/services/serverIds'
+import { mapLimited } from '@/services/mapLimited'
+import { pickRaw, songFieldsChanged } from '@/services/library/rawPass'
+import { genreKey, genresOf } from '@/services/library/songGenres'
 import type { Album, Artist, Song } from '@/types/library'
 import type { LibraryContext } from './context'
 
@@ -37,6 +45,24 @@ export const TOP_SONGS_LIMIT = 10
 // and kick off their own redundant parallel fetch of the whole catalog.
 let fetchAllSongsPromise: Promise<void> | null = null
 
+/** Tells the songs that credit `artist`. Of several artists of the name a
+ * song says by id which of them it means. */
+function ownSongTest(artist: Artist, namesakes: Namesakes): (song: Song) => boolean {
+  const name = artistNameKey(artist.name)
+  const person = namesakes.get(name)?.find(({ ids }) => ids.has(artist.id))
+  return (song) => {
+    if (!creditsArtist(song, artist)) return false
+    const id = person && creditedId(song, name)
+    return !id || person.ids.has(id)
+  }
+}
+
+/** They go into an address, which must not grow with the library. */
+const TELLING_TITLES = 40
+
+/** Albums asked for at once where a view needs the songs of many. */
+const ALBUM_REQUESTS = 6
+
 export interface CatalogActions {
   fetchAlbums(force?: boolean): Promise<void>
   fetchAlbum(id: string): Promise<Album>
@@ -45,6 +71,8 @@ export interface CatalogActions {
   fetchArtistEntry(id: string): Promise<Artist>
   fetchAllSongsForArtist(artist: Artist): Promise<Song[]>
   fetchTopSongsForArtist(artist: Artist, limit?: number): Promise<Song[]>
+  fetchTellingTitles(artist: Artist): Promise<string[]>
+  fetchArtistsWithStats(): Promise<void>
   fetchFrequentAlbums(size?: number): Promise<Album[]>
   fetchRecentlyPlayedAlbums(size?: number): Promise<Album[]>
   fetchRandomAlbums(size?: number): Promise<Album[]>
@@ -196,14 +224,6 @@ export const catalogActions: CatalogActions & ThisType<LibraryContext> = {
     })
   },
 
-  /** Every song by `artist`, across all their albums. `artist.albums` only
-   * has real content when `artist` came from fetchArtist() (getArtist.view
-   * nests full album summaries) — getArtists()' index/list form leaves it
-   * empty, so a caller starting from a plain list-view Artist (e.g.
-   * ArtistsView.vue's play-random) needs to fetchArtist() first. Fetches
-   * each album's full song list via the same cache as fetchAlbum(), since
-   * neither Subsonic endpoint returns song-level data for an artist
-   * directly. */
   /**
    * Every song this artist is on, not only the ones on albums that are
    * *theirs*.
@@ -214,7 +234,11 @@ export const catalogActions: CatalogActions & ThisType<LibraryContext> = {
    * completely empty - no albums, and a song table that never rendered.
    * The same gap hid a guest appearance on somebody else's record.
    *
-   * The second source is the loaded catalogue, sifted by creditsArtist().
+   * Both come from the loaded catalogue: the albums' songs by their album,
+   * the rest sifted by creditsArtist(). Only an album the catalogue does
+   * not have in full (added since it was loaded) is asked for: a "Various
+   * Artists" with 2,257 albums was 2,257 requests otherwise.
+   *
    * Deliberately not a search against the server: this client already
    * holds every track (App.vue asks for the catalogue on startup, and it
    * is cached in IndexedDB), so filtering locally costs no request, has
@@ -223,14 +247,22 @@ export const catalogActions: CatalogActions & ThisType<LibraryContext> = {
    * Jellyfin, whose bridge measures ~9ms per item it returns.
    */
   async fetchAllSongsForArtist(artist: Artist): Promise<Song[]> {
-    const [fromAlbums] = await Promise.all([
-      Promise.all(artist.albums.map((album) => this.fetchAlbum(album.id))).then((albums) =>
-        albums.flatMap((album) => album.songs),
-      ),
-      // Deduped and cached - usually finished, or already in flight,
-      // long before anyone opens an artist.
-      this.fetchAllSongs(),
-    ])
+    // Deduped and cached - usually finished, or already in flight, long
+    // before anyone opens an artist.
+    await this.fetchAllSongs()
+    const byAlbum = new Map<string, Song[]>(artist.albums.map((album) => [album.id, []]))
+    const onAlbums = pickRaw(this.allSongs, (songs) =>
+      songs.filter((song) => byAlbum.has(song.albumId)),
+    )
+    for (const song of onAlbums) byAlbum.get(song.albumId)!.push(song)
+    const incomplete = artist.albums.filter(
+      (album) => byAlbum.get(album.id)!.length < album.songCount,
+    )
+    const fetched = await mapLimited(incomplete, ALBUM_REQUESTS, (album) =>
+      this.fetchAlbum(album.id),
+    )
+    for (const album of fetched) byAlbum.set(album.id, album.songs)
+    const fromAlbums = [...byAlbum.values()].flat()
     // A server where somebody else has this name keeps its songs.
     const own = new Set(
       [artist, ...entriesOf(artist.id, this.artists)].map((entry) => serverOf(entry.id)),
@@ -242,8 +274,9 @@ export const catalogActions: CatalogActions & ThisType<LibraryContext> = {
         .map((entry) => serverOf(entry.id))
         .filter((server) => !own.has(server)),
     )
-    const credited = this.allSongs.filter(
-      (song) => !strangers.has(serverOf(song.id)) && creditsArtist(song, artist),
+    const isOwn = ownSongTest(artist, this.namesakes)
+    const credited = pickRaw(this.allSongs, (songs) =>
+      songs.filter((song) => !strangers.has(serverOf(song.id)) && isOwn(song)),
     )
     // The album copy wins on a tie: it is the same song, and it came from
     // the album endpoint with whatever that fills in more completely.
@@ -258,12 +291,36 @@ export const catalogActions: CatalogActions & ThisType<LibraryContext> = {
     return scoped.length ? scoped : songs
   },
 
-  /** Top songs for an artist by local playCount, sorted descending.
+  /** Top songs for an artist by local playCount, sorted descending. Only
+   * those that credit the artist, as the page's count has it: a mix album is
+   * the DJ's, its songs are other people's. "Various Artists", and whoever
+   * has nothing but such albums, get their songs.
    * ArtistDetailView.vue's own "Show all" toggle passes Infinity to lift
    * this default cap once the artist has more than TOP_SONGS_LIMIT. */
   async fetchTopSongsForArtist(artist: Artist, limit = TOP_SONGS_LIMIT): Promise<Song[]> {
     const songs = await this.fetchAllSongsForArtist(artist)
-    return songs.sort((a, b) => b.playCount - a.playCount).slice(0, limit)
+    const own = isVariousArtists(artist.name)
+      ? songs
+      : songs.filter(ownSongTest(artist, this.namesakes))
+    return (own.length ? own : songs).sort((a, b) => b.playCount - a.playCount).slice(0, limit)
+  },
+
+  /** The artists with what their figures are counted from besides the songs:
+   * the albums say which of them are "Various Artists"'. Without the albums
+   * only that one figure is short. */
+  async fetchArtistsWithStats(): Promise<void> {
+    await Promise.all([this.fetchArtists(), this.fetchAlbums().catch(() => {})])
+  },
+
+  /** Titles that say which artist of a shared name this is, for a service
+   * that knows artists by name only. Empty for everybody else. */
+  async fetchTellingTitles(artist: Artist): Promise<string[]> {
+    if (!this.sharesName(artist)) return []
+    const songs = await this.fetchTopSongsForArtist(artist, Infinity)
+    // Without other people's, which an artist with no song of their own gets.
+    const own = songs.filter((song) => creditsArtist(song, artist)).map(({ title }) => title)
+    const titles = [...artist.albums.map(({ name }) => name).slice(0, TELLING_TITLES / 2), ...own]
+    return [...new Set(titles)].slice(0, TELLING_TITLES)
   },
 
   /** For HomeView's shelves — each a thin wrapper over getAlbumList2's
@@ -321,6 +378,7 @@ export const catalogActions: CatalogActions & ThisType<LibraryContext> = {
       entry.playCount = (entry.playCount ?? 0) + 1
       entry.lastPlayed = playedAt
     }
+    songFieldsChanged('playCount', 'lastPlayed')
     this.playsNoted++
   },
 
@@ -339,7 +397,10 @@ export const catalogActions: CatalogActions & ThisType<LibraryContext> = {
    * it (or the proxy in front of it) falls over with a 502. */
   async fetchSongsByGenre(genre: string): Promise<Song[]> {
     await this.fetchAllSongs()
-    return this.visibleSongs.filter((song) => song.genre === genre)
+    const wanted = genreKey(genre)
+    return pickRaw(this.visibleSongs, (songs) =>
+      songs.filter((song) => genresOf(song).some((name) => genreKey(name) === wanted)),
+    )
   },
 
   /** The complete song catalog — used by SongsView so filtering/sorting

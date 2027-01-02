@@ -37,7 +37,14 @@ def library_api(monkeypatch):
 
     def request(method, url, params=None, headers=None, content=None, timeout=None):
         calls.append(
-            {"method": method, "url": url, "params": params, "headers": headers, "content": content}
+            {
+                "method": method,
+                "url": url,
+                "params": params,
+                "headers": headers,
+                "content": content,
+                "timeout": timeout,
+            }
         )
         answer = answers.pop(0) if answers else httpx.Response(200, json={"running": False})
         if isinstance(answer, Exception):
@@ -46,7 +53,7 @@ def library_api(monkeypatch):
 
     fake = MagicMock()
     fake.request = request
-    monkeypatch.setattr(http_client, "client", lambda: fake)
+    monkeypatch.setattr(http_client, "strict_client", lambda: fake)
     return calls, answers
 
 
@@ -271,7 +278,7 @@ def test_a_library_elsewhere_limiting_tries_says_so(client, sign_in_server):
 
     r = client.post("/own-library/sign-in", json=_SIGN_IN)
 
-    assert r.json()["reason"] == "rate_limited"
+    assert r.json()["reason"] == "too_many_tries"
 
 
 def test_the_internal_address_is_asked_instead(client, sign_in_server):
@@ -376,7 +383,7 @@ def test_wrong_passwords_are_limited_per_address_and_per_account(client, sign_in
 
     again = client.post("/own-library/sign-in", json={**_SIGN_IN, "username": "THOMAS"})
 
-    assert again.json()["reason"] == "rate_limited"
+    assert again.json()["reason"] == "too_many_tries"
     # Only the ping: the library is not asked for the password any more.
     assert len(seen) == asked + 1
     own_library_route.limiter.clear()
@@ -406,7 +413,7 @@ def test_the_account_limit_holds_whatever_the_address(client, sign_in_server, mo
     other_case = client.post("/own-library/sign-in", json={**_SIGN_IN, "username": "THOMAS"})
     someone_else = client.post("/own-library/sign-in", json={**_SIGN_IN, "username": "anna"})
 
-    assert other_case.json()["reason"] == "rate_limited"
+    assert other_case.json()["reason"] == "too_many_tries"
     assert someone_else.json()["reason"] == "rejected"
 
 
@@ -683,7 +690,16 @@ def plays(own_library, tmp_path, monkeypatch):
     return rows
 
 
-def test_resolving_duplicates_carries_the_plays_on_this_server(client, library_api, plays):
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("duplicates/g1/resolve", {"keep": "kept"}),
+        ("duplicates/keep", {"keep": "kept", "drop": "moved"}),
+    ],
+)
+def test_resolving_duplicates_carries_the_plays_on_this_server(
+    client, library_api, plays, path, body
+):
     calls, answers = library_api
     answers += [
         httpx.Response(200, json={"kept": {"id": "kept"}, "moved": ["moved"]}),
@@ -691,11 +707,11 @@ def test_resolving_duplicates_carries_the_plays_on_this_server(client, library_a
         httpx.Response(200, json={"done": True}),
     ]
 
-    r = client.post("/own-library/duplicates/g1/resolve", json={"keep": "kept"})
+    r = client.post(f"/own-library/{path}", json=body)
 
     assert r.status_code == 200
     assert [(c["method"], c["url"].split("/library/v1/")[1]) for c in calls] == [
-        ("POST", "duplicates/g1/resolve"),
+        ("POST", path),
         ("GET", "duplicates/resolutions"),
         ("DELETE", "duplicates/resolutions/r1"),
     ]
@@ -705,6 +721,19 @@ def test_resolving_duplicates_carries_the_plays_on_this_server(client, library_a
         ("thomas", "untouched", "", "", "Other", "", ""),
         ("thomas", "moved", "al-old", "al-old", "Song", "", ""),
     ]
+
+
+def test_plays_are_not_looked_up_while_a_decision_waits(client, library_api, plays):
+    calls, answers = library_api
+    waiting = {"for": "scan", "done": 0, "total": 0, "ahead": 0}
+    answers += [httpx.Response(200, json={"pending": "a", "waiting": waiting})]
+
+    r = client.post("/own-library/duplicates/g1/resolve?call=a", json={"keep": "kept"})
+
+    assert r.json() == {"pending": "a", "waiting": waiting}
+    assert len(calls) == 1
+    # Longer than the library takes to say that it is still at it.
+    assert calls[0]["timeout"] > 20
 
 
 def test_a_missing_song_taken_over_carries_its_plays(client, library_api, plays):

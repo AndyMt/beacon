@@ -27,6 +27,7 @@
           />
         </template>
         <template #meta>
+          <template v-if="artist.disambiguation">{{ artist.disambiguation }} · </template>
           {{ $n(artist.albumCount) }}
           {{ artist.albumCount === 1 ? $t('library.album1') : $t('library.albumsN') }} ·
           {{ $n(totalSongCount) }}
@@ -62,6 +63,15 @@
               @take-in="download"
               @save="saveFiles"
             />
+            <v-btn
+              v-if="sortableId"
+              variant="tonal"
+              rounded="pill"
+              prepend-icon="mdi-folder-music-outline"
+              :to="{ name: 'sort-artist', query: { artist: sortableId, name: artist.name } }"
+            >
+              {{ $t('tools.sort.button') }}
+            </v-btn>
           </div>
         </template>
       </detail-hero>
@@ -146,6 +156,8 @@ import {
   type AlbumSort,
   type AlbumSortKey,
 } from '@/services/albumSort'
+import { getDeezerArtistLink } from '@/services/connect/deezer'
+import { isVariousArtists } from '@/services/artistCredits'
 import { readCardGridView, writeCardGridView } from '@/services/cardGridView'
 import SongTable from '@/components/library/SongTable.vue'
 import SonicSimilarArtists from '@/components/library/SonicSimilarArtists.vue'
@@ -154,6 +166,7 @@ import {
   getArtistBio,
   getArtistImages,
   getArtistLinks,
+  getArtistLinksByMbid,
   type ArtistBio as ArtistBioData,
 } from '@/services/connect/recommendations'
 import ArtistBio from '@/components/library/ArtistBio.vue'
@@ -171,6 +184,7 @@ import { preloadImage } from '@/services/preloadImage'
 import { useFanartStore } from '@/stores/fanart'
 import { canSaveToDevice, saveToDevice } from '@/services/library/saveToDevice'
 import { useTakeInStore } from '@/stores/takeIn'
+import { canEditTags } from '@/services/library/tagEditing'
 import { artistIds } from '@/services/library/mergeArtists'
 import { serverOf } from '@/services/serverIds'
 import { toExternalLinkList, type ExternalLinkKey } from '@/components/library/externalArtistLinks'
@@ -257,6 +271,11 @@ export default {
       if (!this.artist) return ''
       return artistIds(this.artist).find((id) => canSaveToDevice([id])) ?? ''
     },
+    /** The artist's id in the own library, for whoever may write its tags. */
+    sortableId(): string {
+      if (!this.artist) return ''
+      return artistIds(this.artist).find((id) => canEditTags([id])) ?? ''
+    },
     takeInRunning(): boolean {
       return !!this.takeInId && useTakeInStore().downloadingAny([this.takeInId])
     },
@@ -298,6 +317,12 @@ export default {
       return toExternalLinkList(this.externalLinkUrls)
     },
     /** The artist's Fanart.tv clear logo, or null for the plain-text name. */
+    /** The artist's MusicBrainz id where the name alone finds somebody else.
+     * From the page's own artist: one without an album is in no list. */
+    sharedNameMbid(): string | undefined {
+      const artist = this.artist
+      return artist && this.libraryStore.sharesName(artist) ? artist.musicBrainzId : undefined
+    },
     artistLogo(): string | null {
       return this.artistArt?.logo ?? null
     },
@@ -395,6 +420,8 @@ export default {
       }
       if (this.$route.params.id !== id) return
       this.artist = artist
+      // Their songs are counted by album.
+      if (isVariousArtists(artist.name)) void this.libraryStore.fetchAlbums().catch(() => {})
       void this.loadExternalLinks(artist.name, id)
       void this.loadBio(artist.name, id)
       void this.loadArt(artist.name, id)
@@ -450,10 +477,13 @@ export default {
     // Promise.all — the Deezer and MusicBrainz-links lookups are
     // independent endpoints; one failing shouldn't hide the other's
     // results too.
+    // Deezer's is found by name; for an artist who shares it see
+    // loadSharedNameDeezerLink().
     async loadExternalLinks(name: string, id: string) {
+      const mbid = this.sharedNameMbid
       const [images, links] = await Promise.allSettled([
-        getArtistImages([name]),
-        getArtistLinks([name]),
+        getArtistImages(mbid ? [] : [name]),
+        mbid ? getArtistLinksByMbid([mbid]) : getArtistLinks([name]),
       ])
       if (this.$route.params.id !== id) return
 
@@ -465,11 +495,27 @@ export default {
         console.error('[artist-detail] Deezer link lookup failed:', images.reason)
       }
       if (links.status === 'fulfilled') {
-        Object.assign(urls, links.value[name])
+        Object.assign(urls, links.value[mbid ?? name])
       } else {
         console.error('[artist-detail] Artist links lookup failed:', links.reason)
       }
       this.externalLinkUrls = urls
+      if (mbid) await this.loadSharedNameDeezerLink(id)
+    },
+    /** After the other links: telling the artists apart takes Deezer several
+     * requests. */
+    async loadSharedNameDeezerLink(id: string) {
+      if (!this.artist) return
+      try {
+        const titles = await this.libraryStore.fetchTellingTitles(this.artist)
+        if (!titles.length || this.$route.params.id !== id) return
+        const deezer = await getDeezerArtistLink(this.artist.name, titles)
+        if (deezer && this.$route.params.id === id) {
+          this.externalLinkUrls = { ...this.externalLinkUrls, deezer }
+        }
+      } catch (error) {
+        console.error('[artist-detail] Deezer link lookup failed:', error)
+      }
     },
     // Same terms as loadExternalLinks() above: fired and forgotten, and a
     // failure just leaves the paragraph out.
@@ -477,7 +523,7 @@ export default {
       const locale = this.$i18n.locale
       let bio: ArtistBioData | null = null
       try {
-        bio = await getArtistBio(name, locale)
+        bio = await getArtistBio(name, locale, this.sharedNameMbid)
       } catch (error) {
         console.error('[artist-detail] Artist bio lookup failed:', error)
       }
@@ -499,7 +545,7 @@ export default {
       }
       let art: ArtistArt | null = null
       try {
-        art = await getArtistArt(name)
+        art = await getArtistArt(name, this.sharedNameMbid)
       } catch (error) {
         console.error('[artist-detail] Fanart.tv lookup failed:', error)
       }
@@ -527,7 +573,7 @@ export default {
       // The page may have moved on to another artist while it loaded.
       if (this.artistArt !== art) return
       this.artistArt = { ...art, background: next }
-      rememberBackground(artist.name, next)
+      rememberBackground(artist.name, next, this.sharedNameMbid)
     },
     async toggleStar() {
       if (!this.artist) return
@@ -536,8 +582,10 @@ export default {
     async setRating(rating: number) {
       if (this.artist) await this.libraryStore.rate(this.artist, rating)
     },
-    loadPreview(): Promise<Song[]> {
-      return artistPreviewSongs(this.artist?.name ?? '')
+    async loadPreview(): Promise<Song[]> {
+      if (!this.artist) return []
+      const titles = await this.libraryStore.fetchTellingTitles(this.artist)
+      return artistPreviewSongs(this.artist.name, titles)
     },
     async startArtistRadio() {
       if (!this.artist) return

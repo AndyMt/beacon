@@ -1,11 +1,12 @@
 /** This device's own player: a song on its own, or a mix of several. */
+import { keptIfSame, songsBetween } from '@/services/playback/queueOps'
 import { getAudioEngine } from '@/services/audioEngine'
 import { mixQuality, plan, prefersHls } from '@/services/streamQuality'
 import { useLibraryStore } from '../library'
-import { useTransitionsStore } from '../transitions'
+import { useTransitionsStore, type MixInKind } from '../transitions'
 import type { Song } from '@/types/library'
 import { getLocalMix, upcomingSongs } from '@/services/playback/localMix'
-import { runtime } from './shared'
+import { announceNowPlaying, cancelPendingStart, runtime } from './shared'
 import type { PlaybackContext } from './context'
 
 // Stream time at which the song this device's mix is playing began - see
@@ -18,6 +19,7 @@ export interface LocalActions {
   startLocalSong(song: Song, position: number, autoplay: boolean): void
   localMixWanted(): boolean
   startLocalMix(song: Song, position: number, autoplay: boolean): Promise<void>
+  fadeLocalMixTo(mixIn: MixInKind): Promise<boolean>
   followLocalMix(streamTime: number): void
   mixBufferedPosition(): number
   localMixSongBegan(songId: string, queueIndex: number): void
@@ -46,6 +48,7 @@ export const localActions: LocalActions & ThisType<PlaybackContext> = {
    * state. Positioned from this.localPosition, this session's own live
    * value, rather than resumeLocalPlayback()'s stored snapshot. */
   prepareLocalPlayback(autoplay = false): void {
+    cancelPendingStart()
     // Casting is over; there is nothing left to resume on a device.
     this.castInterrupted = false
     this.isPlaying = false
@@ -128,6 +131,14 @@ export const localActions: LocalActions & ThisType<PlaybackContext> = {
     // startCurrent() measured the song before it got here; a reload, a
     // preview's end or a cast's end did not.
     void this.measureLoudness(true)
+    if (this.fadingOut) {
+      // A new source ends the wait for the picked song: it is what starts.
+      this.fadingOut = null
+      song = this.queuedSong ?? song
+      position = 0
+      this.localPosition = 0
+      runtime.scrobbledSongId = null
+    }
     this.mixNextLocked = false
     this.mixTransitions = []
     if (this.localMixWanted()) {
@@ -176,8 +187,29 @@ export const localActions: LocalActions & ThisType<PlaybackContext> = {
       if (started) mixSongStartedAt = null
     } catch (error) {
       console.error('[playback] Could not start the mix, playing the song on its own:', error)
+      // stop() forgets a pause pressed while connect was being asked.
+      const play = autoplay && !getLocalMix().paused
       getLocalMix().stop()
-      this.startLocalSongDirectly(song, position, autoplay)
+      this.startLocalSongDirectly(song, position, play)
+    }
+  },
+
+  /** Has the queue's song fade in within the running mix, over the one still
+   * heard (`fadingOut`) - where this device cannot play the two side by side
+   * itself: a phone, and WebKit. False when it takes a new run. */
+  async fadeLocalMixTo(mixIn: MixInKind): Promise<boolean> {
+    try {
+      const mix = getLocalMix()
+      const fading = await mix.fadeTo(
+        upcomingSongs(this.queue, this.currentIndex, this.repeatMode, this.replayGainSettings),
+        this.repeatMode,
+        useTransitionsStore().mixInPayload(mixIn),
+      )
+      if (fading && this.fadingOut) this.fadingOut.startsIn = mix.nextStartsIn
+      return fading
+    } catch (error) {
+      console.error('[playback] Could not fade to the picked song, cutting to it:', error)
+      return false
     }
   },
 
@@ -209,7 +241,12 @@ export const localActions: LocalActions & ThisType<PlaybackContext> = {
     }
     this.localPosition = heard.position
     this.bufferedPosition = this.mixBufferedPosition()
-    this.mixNextLocked = getLocalMix().nextLocked
+    if (this.fadingOut && this.fadingOut.startsIn !== null) {
+      this.fadingOut.startsIn = getLocalMix().nextStartsIn
+    }
+    // What is settled while one fades in is that song, not the one after it.
+    this.mixNextLocked = !this.fadingOut && getLocalMix().nextLocked
+    this.mixLockedSongIds = keptIfSame(this.mixLockedSongIds, getLocalMix().lockedSongIds ?? null)
     this.mixTransitions = getLocalMix().transitions
   },
 
@@ -224,19 +261,22 @@ export const localActions: LocalActions & ThisType<PlaybackContext> = {
   },
 
   localMixSongBegan(songId: string, queueIndex: number): void {
-    const index =
-      this.queue[queueIndex]?.id === songId
-        ? queueIndex
-        : this.queue.findIndex((song) => song.id === songId)
+    let index = queueIndex
+    if (this.queue[index]?.id !== songId) {
+      // Rendered before an edit moved it: the next one in play order, as the
+      // song may be queued more than once. A picked song is already current.
+      const from = this.fadingOut ? this.currentIndex - 1 : this.currentIndex
+      const ahead = (place: number) => songsBetween(from, place, this.queue.length)
+      const places = [...this.queue.keys()].filter((place) => this.queue[place]!.id === songId)
+      index = places.sort((a, b) => ahead(a) - ahead(b))[0] ?? -1
+    }
     if (index < 0) return
+    this.fadingOut = null
     this.currentIndex = index
     const song = this.queue[index]!
     this.duration = song.duration
     runtime.scrobbledSongId = null
-    void useLibraryStore()
-      .client()
-      .scrobble(song.id, false)
-      .catch((error) => console.error('[scrobble] now-playing failed:', error))
+    announceNowPlaying(song.id)
     void this.maybeAutoplay()
     this.syncLocalMixQueue()
   },

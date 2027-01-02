@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mihaitom/beacon/library/internal/tags"
 )
 
 // DuplicateCandidate is a present song as the duplicate search sees it.
@@ -24,6 +27,8 @@ type DuplicateCandidate struct {
 	Title       string
 	// MusicBrainz recording id, "" when the tags have none.
 	Recording string
+	// AcoustID's id of what was heard in it, "" where that is not sure.
+	Sound string
 }
 
 // DuplicateCandidates lists the present songs of these libraries, of all
@@ -174,6 +179,20 @@ func (s *Store) KeepApart(ctx context.Context, groupID string) error {
 	return tx.Commit()
 }
 
+// KeepAllApart does so with every group there is.
+func (s *Store) KeepAllApart(ctx context.Context) error {
+	groups, err := s.strings(ctx, `SELECT g.id FROM duplicate_group g WHERE `+liveGroup)
+	if err != nil {
+		return err
+	}
+	for _, id := range groups {
+		if err := s.KeepApart(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
 func presentCopies(ctx context.Context, tx *sql.Tx, groupID string) ([]string, error) {
 	var one int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM duplicate_group WHERE id = ?`, groupID).Scan(&one)
@@ -213,7 +232,8 @@ func (s *Store) ForgetApart(ctx context.Context) error {
 	return err
 }
 
-// DuplicateSearchedAt is when the last search ended; zero before the first.
+// DuplicateSearchedAt is when the last search ended; zero before the first,
+// which starts from every library.
 func (s *Store) DuplicateSearchedAt(ctx context.Context) (time.Time, DuplicateScope, error) {
 	var at int64
 	var libraries string
@@ -221,7 +241,7 @@ func (s *Store) DuplicateSearchedAt(ctx context.Context) (time.Time, DuplicateSc
 	err := s.db.QueryRowContext(ctx, `SELECT finished_at, libraries, within FROM duplicate_search WHERE id = 1`).
 		Scan(&at, &libraries, &scope.Within)
 	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, scope, nil
+		return time.Time{}, DuplicateScope{All: true}, nil
 	}
 	if err != nil {
 		return time.Time{}, scope, err
@@ -273,6 +293,8 @@ type DuplicateSong struct {
 	Ratings    int
 	Plays      int
 	Playlists  int
+	// The tags are surely another song's than the one heard.
+	Misnamed bool
 }
 
 // DuplicateListing is a page of groups.
@@ -302,9 +324,24 @@ type DuplicateFilter struct {
 }
 
 // A group counts while two of its copies are still there: a scan may have
-// lost one since the search.
-const liveGroup = `(SELECT count(*) FROM duplicate_song ds JOIN song s ON s.id = ds.song_id
-	WHERE ds.group_id = g.id AND s.missing = 0) >= 2`
+// lost one since the search. One found across libraries does not while those
+// are kept apart (LibrariesApart).
+const liveGroup = `(SELECT count(*) >= 2 AND (count(DISTINCT s.library_id) = 1
+		OR EXISTS (SELECT 1 FROM setting WHERE key = '` + SettingLibrariesApart + `' AND value = 'off'))
+	FROM duplicate_song ds JOIN song s ON s.id = ds.song_id WHERE ds.group_id = g.id AND s.missing = 0)`
+
+// HiddenDuplicates says whether a group left out for spanning libraries
+// (liveGroup) also has two copies in one of them: only a new search finds
+// those by themselves.
+func (s *Store) HiddenDuplicates(ctx context.Context) (hidden bool, err error) {
+	if !s.LibrariesApart(ctx) {
+		return false, nil
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM duplicate_song ds JOIN song s ON s.id = ds.song_id
+		WHERE s.missing = 0 GROUP BY ds.group_id
+		HAVING count(DISTINCT s.library_id) > 1 AND count(*) > count(DISTINCT s.library_id))`).Scan(&hidden)
+	return hidden, err
+}
 
 // Duplicates lists a page of the last search's groups.
 func (s *Store) Duplicates(ctx context.Context, f DuplicateFilter) (DuplicateListing, error) {
@@ -411,7 +448,8 @@ const (
 // duplicateSongColumns are a DuplicateSong of song s in library l.
 const duplicateSongColumns = `s.id, s.library_id, l.name, l.path, s.path, s.suffix,
 	s.bitrate, s.sample_rate, s.bit_depth, s.size, s.mtime, s.duration, s.title, s.artist, s.album, s.album_id,
-	` + songFavourites + `, ` + songRatings + `, ` + songPlays + `, ` + songPlaylists
+	` + songFavourites + `, ` + songRatings + `, ` + songPlays + `, ` + songPlaylists + `,
+	EXISTS (SELECT 1 FROM sound_check c WHERE c.song_id = s.id AND ` + strangeTags + `)`
 
 func scanDuplicateSongs(rows *sql.Rows, err error) ([]DuplicateSong, error) {
 	if err != nil {
@@ -423,7 +461,7 @@ func scanDuplicateSongs(rows *sql.Rows, err error) ([]DuplicateSong, error) {
 		var d DuplicateSong
 		if err := rows.Scan(&d.ID, &d.LibraryID, &d.LibraryName, &d.LibraryPath, &d.Path, &d.Suffix,
 			&d.Bitrate, &d.SampleRate, &d.BitDepth, &d.Size, &d.Mtime, &d.Duration, &d.Title, &d.Artist, &d.Album, &d.AlbumID,
-			&d.Favourites, &d.Ratings, &d.Plays, &d.Playlists); err != nil {
+			&d.Favourites, &d.Ratings, &d.Plays, &d.Playlists, &d.Misnamed); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -542,12 +580,15 @@ func (s *Store) ResolveDuplicates(ctx context.Context, groupID string, keep Dupl
 			return err
 		}
 	}
-	for _, id := range others {
+	for i, id := range others {
 		if err := carrySong(ctx, tx, id, keep.ID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE song SET missing = 1, missing_since = ? WHERE id = ?`,
 			time.Now().Unix(), id); err != nil {
+			return err
+		}
+		if err := setAside(ctx, tx, moves[i]); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM duplicate_move WHERE song_id = ?`, id); err != nil {
@@ -757,4 +798,33 @@ func carryAnnotations(ctx context.Context, tx *sql.Tx, itemType, from, to string
 // likeEscape keeps a word's % and _ literal under ESCAPE '\'.
 func likeEscape(w string) string {
 	return strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(w)
+}
+
+// DuplicatesFolder is where a library's resolved copies go, at its top.
+const DuplicatesFolder = ".beacon-duplicates"
+
+// setAside has a copy's song be where its file went, so that its old path
+// is free for the one kept. A scan never looks there, so it stays missing.
+func setAside(ctx context.Context, tx *sql.Tx, m DuplicateMove) error {
+	var library int64
+	var root, old string
+	if err := tx.QueryRowContext(ctx, `SELECT l.id, l.path, s.path FROM song s JOIN library l ON l.id = s.library_id
+		WHERE s.id = ?`, m.SongID).Scan(&library, &root, &old); err != nil {
+		return err
+	}
+	to := DuplicatesFolder + "/" + old
+	if rel, err := filepath.Rel(root, m.To); err == nil {
+		to = tags.NFC(filepath.ToSlash(rel))
+	}
+	// An earlier copy had the name, and its file is gone from the trash.
+	var taken bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM song WHERE library_id = ? AND path = ? AND id != ?)`,
+		library, to, m.SongID).Scan(&taken); err != nil {
+		return err
+	}
+	if taken {
+		to = DuplicatesFolder + "/" + m.SongID + "/" + old
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE song SET path = ? WHERE id = ?`, to, m.SongID)
+	return err
 }

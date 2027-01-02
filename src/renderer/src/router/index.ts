@@ -136,6 +136,48 @@ const router = createRouter({
       component: () => import('../views/ToolsView.vue'),
     },
     {
+      path: '/tools/tags/results',
+      name: 'tag-bulk',
+      component: () => import('../views/TagBulkView.vue'),
+    },
+    {
+      path: '/tools/tags/sound',
+      name: 'sound-check',
+      component: () => import('../views/TagSongsView.vue'),
+      props: { all: true },
+    },
+    {
+      path: '/tools/tags/loose',
+      name: 'loose-songs',
+      component: () => import('../views/TagSongsView.vue'),
+      props: { loose: true },
+    },
+    {
+      path: '/tools/tags/sort',
+      name: 'sort-artist',
+      component: () => import('../views/SortArtistView.vue'),
+    },
+    {
+      path: '/tools/tags/artists',
+      name: 'sort-artists',
+      component: () => import('../views/SortArtistsView.vue'),
+    },
+    {
+      path: '/tools/albums/:id',
+      name: 'tag-album',
+      component: () => import('../views/TagAlbumView.vue'),
+    },
+    {
+      path: '/tools/albums/:id/songs',
+      name: 'tag-songs',
+      component: () => import('../views/TagSongsView.vue'),
+    },
+    {
+      path: '/tools/import/:id',
+      name: 'import-album',
+      component: () => import('../views/ImportAlbumView.vue'),
+    },
+    {
       path: '/now-playing',
       name: 'now-playing',
       component: () => import('../views/NowPlayingView.vue'),

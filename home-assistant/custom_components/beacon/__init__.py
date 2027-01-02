@@ -19,6 +19,7 @@ PLATFORMS = [
     Platform.SELECT,
     Platform.SWITCH,
     Platform.BUTTON,
+    Platform.IMAGE,
     Platform.SENSOR,
 ]
 ACTIVE_UNIQUE_ID = "active"
@@ -47,7 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryAuthFailed("This entry uses Beacon's retired Home automation key")
 
     client = make_client(hass, entry.data)
-    coordinator = BeaconCoordinator(hass, client)
+    coordinator = BeaconCoordinator(hass, client, entry)
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     coordinator.start()

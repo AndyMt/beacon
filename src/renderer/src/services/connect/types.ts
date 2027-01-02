@@ -62,7 +62,8 @@ export interface DiscoveredDevice {
   location?: string
   // Sonos-only.
   ip?: string
-  in_use_by_session_id?: string | null
+  /** Another account's session holds it. */
+  in_use_by_other?: boolean
   in_use_by_name?: string | null
   in_use_by_song?: string | null
 }
@@ -141,6 +142,7 @@ export interface LoginFailedError {
     | 'server_unavailable'
     | 'server_error'
     | 'rate_limited'
+    | 'too_many_tries'
     | 'incompatible'
     | 'auth_unsupported'
     | 'quick_connect_disabled'
@@ -154,6 +156,8 @@ export interface LoginFailedError {
     | 'certificate_password'
     | 'certificate_expired'
     | 'other_account'
+    | 'server_not_allowed'
+    | 'plex_unconfirmed'
     | 'unknown'
   // Set when the internal address failed, not the one signed in with.
   address?: 'internal'
@@ -260,6 +264,8 @@ export interface ConfigRequest {
 
 export interface ConfigResponse {
   status: string
+  // The key to the account's session, for X-Connect-Session and ?session=.
+  session: string
   // The account's internal address, if it has chosen one.
   internal_url?: string
   // Opens the account's access through a login page from this device.
@@ -430,6 +436,9 @@ export interface CastPartyRequest {
   guest_id: string
   guest_name: string
   requested_at: number
+  /** See stores/party.ts's PartyRequest.cameAfter. */
+  came_after?: string | null
+  came_after_copies?: number
 }
 
 export interface ConnectStatus {
@@ -465,6 +474,10 @@ export interface ConnectStatus {
   /** With transitions on: the song after the current one is settled in the
    * mix - see stores/playback.ts's lockedNextIndex. */
   next_locked: boolean
+  /** The songs that holds for, in the order they play: one whose server is
+   * away is passed over, and with a very short one the song after it is
+   * settled too. Absent from an older connect. */
+  locked_song_ids?: string[]
   /** With transitions on: how the songs heard now blend into the next - see
    * stores/playback.ts's upcomingTransition. */
   transitions: MixTransition[]
@@ -473,6 +486,10 @@ export interface ConnectStatus {
    * and where the queue's song goes back to. */
   preview: { song_ids: string[]; index: number; resume_at: number } | null
   elapsed: number
+  /** Seconds until the song picked by hand, where the queue already stands,
+   * fades in over current_song (connect/core/mix_cast.py's fade_to()).
+   * Absent from an older connect. */
+  starts_in?: number | null
   ended: boolean
   /** Songs begun from the start, seeks and resumes not counted - what tells
    * a repeat-one replay from the same song carrying on. */
@@ -573,6 +590,10 @@ export interface PlayResponse {
   // PlayRequest.paused). The next /resume is what actually starts it.
   status: 'playing' | 'paused' | 'superseded'
   stream_url?: string
+  /** The song was not started but will fade in within the running stream,
+   * in so many seconds. */
+  fading?: boolean
+  starts_in?: number | null
 }
 
 /** POST /queue's response — same `superseded` convention as PlayResponse
@@ -595,6 +616,8 @@ export interface LyricSearchResult {
   artist: string
   id: string
   isSync: boolean | null
+  /** Timed word by word. Absent from an older connect. */
+  hasWords?: boolean
   name: string
   source: string
   score: number
@@ -613,6 +636,8 @@ export interface AutoLyricsResult {
   lyrics: string
   name: string
   source: string
+  /** Whether a sheet with word times could not be looked for just now. */
+  wordsUnknown?: boolean
 }
 
 /** How one song blends into the next in a mix (connect's
@@ -644,4 +669,9 @@ export interface MixTransition {
   next_song_id: string
   next_queue_index: number | null
   end: number
+  /** Stream time of the change, once it is rendered. */
+  at?: number | null
+  /** The change has been heard. In a local mix told by the tab, see
+   * LocalMixPlayer.transitions. */
+  passed?: boolean
 }

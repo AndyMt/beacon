@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/mihaitom/beacon/library/internal/duplicates"
+	"github.com/mihaitom/beacon/library/internal/ondisk"
 	"github.com/mihaitom/beacon/library/internal/scanner"
 	"github.com/mihaitom/beacon/library/internal/store"
+	"github.com/mihaitom/beacon/library/internal/tagging"
+	"github.com/mihaitom/beacon/library/internal/tagwrite"
 	"github.com/mihaitom/beacon/library/internal/trash"
 )
 
@@ -21,6 +24,7 @@ const (
 	KeyNotInGroup  = "not_in_group"
 	KeyChanged     = "changed"
 	KeyMoveFailed  = "move_failed"
+	KeyApart       = "libraries_apart"
 	duplicatesPage = 20
 	maxPage        = 100
 )
@@ -54,7 +58,8 @@ func (s *Server) duplicateSearch(*http.Request, *caller) (any, error) {
 }
 
 // SearchScope is what a search takes in: the libraries by id, all of them
-// when empty, and whether copies are compared only within each one.
+// when empty, and whether copies were compared only within each one, which is
+// a setting (store.LibrariesApart) and not up to who starts one.
 type SearchScope struct {
 	Libraries []int64 `json:"libraries"`
 	Within    bool    `json:"within"`
@@ -64,7 +69,7 @@ type SearchScope struct {
 }
 
 // duplicateSearchStart starts a search of what the body asks for; without
-// a body, of every library across all of them.
+// a body, of every library.
 func (s *Server) duplicateSearchStart(r *http.Request, c *caller) (any, error) {
 	var scope SearchScope
 	if r.ContentLength != 0 {
@@ -94,7 +99,7 @@ func (s *Server) duplicateSearchStart(r *http.Request, c *caller) (any, error) {
 		picked = []int64{}
 	}
 	// Within a single library is no choice.
-	within := scope.Within && (len(picked) > 1 || (len(picked) == 0 && len(known) > 1))
+	within := s.store.LibrariesApart(r.Context()) && (len(picked) > 1 || (len(picked) == 0 && len(known) > 1))
 	if err := s.duplicates.Start(s.ctx, store.DuplicateScope{Libraries: picked, Within: within}); errors.Is(err, duplicates.ErrRunning) {
 		return nil, &Error{Status: http.StatusConflict, Key: KeyRunning}
 	}
@@ -114,7 +119,10 @@ type DuplicateList struct {
 	Scope SearchScope `json:"scope"`
 	Total int         `json:"total"`
 	// Whether songs were kept apart, which DELETE /duplicates/apart undoes.
-	Apart  bool             `json:"apart"`
+	Apart bool `json:"apart"`
+	// Hidden: a new search would find duplicates the last one has only
+	// together with copies of other libraries (store.HiddenDuplicates).
+	Hidden bool             `json:"hidden"`
 	Groups []DuplicateGroup `json:"groups"`
 	// The copies moved into the duplicates folders and still there.
 	Trash TrashWaiting `json:"trash"`
@@ -160,13 +168,18 @@ type DuplicateCopy struct {
 	// kept, it takes what they had on the others out of their reach. In
 	// a group listing only.
 	LosingIfKept []string `json:"losingIfKept"`
+	// Damaged (tagwrite.ErrBroken), so not the one to keep. In a group
+	// listing only.
+	Damaged bool `json:"damaged"`
+	// It sounds like another song than its tags name.
+	Misnamed bool `json:"misnamed"`
 }
 
 func copyOf(d store.DuplicateSong) DuplicateCopy {
 	return DuplicateCopy{LosingIfKept: []string{}, ID: d.ID, LibraryID: d.LibraryID, Library: d.LibraryName, Path: d.Path, Suffix: d.Suffix,
 		Bitrate: d.Bitrate, SampleRate: d.SampleRate, BitDepth: d.BitDepth, Size: d.Size,
 		Duration: d.Duration, Title: d.Title, Artist: d.Artist, Album: d.Album, AlbumID: d.AlbumID,
-		Favourites: d.Favourites, Ratings: d.Ratings, Plays: d.Plays, Playlists: d.Playlists}
+		Favourites: d.Favourites, Ratings: d.Ratings, Plays: d.Plays, Playlists: d.Playlists, Misnamed: d.Misnamed}
 }
 
 func (s *Server) duplicateList(r *http.Request, _ *caller) (any, error) {
@@ -180,7 +193,7 @@ func (s *Server) duplicateList(r *http.Request, _ *caller) (any, error) {
 		f.Library = id
 	}
 	switch f.Kind {
-	case "", duplicates.KindExact, duplicates.KindAudio, duplicates.KindTags:
+	case "", duplicates.KindExact, duplicates.KindAudio, duplicates.KindTags, duplicates.KindSound:
 	default:
 		return nil, badBody("unknown kind")
 	}
@@ -206,12 +219,16 @@ func (s *Server) duplicateList(r *http.Request, _ *caller) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	hidden, err := s.store.HiddenDuplicates(r.Context())
+	if err != nil {
+		return nil, err
+	}
 	files, earliest, err := s.store.TrashSummary(r.Context(), store.TrashDuplicate)
 	if err != nil {
 		return nil, err
 	}
 	out := DuplicateList{SearchedAt: timeOrNil(at), Scope: SearchScope{Libraries: scope.Libraries, Within: scope.Within, All: scope.All},
-		Total: listing.Total, Apart: apart,
+		Total: listing.Total, Apart: apart, Hidden: hidden,
 		Groups: []DuplicateGroup{}, Trash: TrashWaiting{Files: files}}
 	if files > 0 {
 		out.Trash.NextAt = earliest + int64(trash.Kept/time.Second)
@@ -223,7 +240,9 @@ func (s *Server) duplicateList(r *http.Request, _ *caller) (any, error) {
 	for _, g := range listing.Groups {
 		group := DuplicateGroup{ID: g.ID, Kind: g.Kind, Suggested: g.Suggested, Songs: []DuplicateCopy{}}
 		for _, d := range g.Songs {
-			group.Songs = append(group.Songs, copyOf(d))
+			c := copyOf(d)
+			c.Damaged = tagwrite.Broken(ondisk.Path(d.LibraryPath, d.Path))
+			group.Songs = append(group.Songs, c)
 		}
 		for i, kept := range group.Songs {
 			for _, other := range group.Songs {
@@ -266,35 +285,65 @@ func (s *Server) duplicateResolve(r *http.Request, _ *caller) (any, error) {
 	if req.Keep == "" {
 		return nil, badBody("keep is missing")
 	}
-	// Measuring writes into files that are about to move.
-	if s.measure.Status().Running {
-		return nil, &Error{Status: http.StatusConflict, Key: KeyBusy}
-	}
-	whileIdle := s.setup.WhileIdle
-	if whileIdle == nil {
-		whileIdle = func(f func() error) error { return f() }
-	}
-	res, err := s.duplicates.Resolve(r.Context(), r.PathValue("id"), req.Keep, whileIdle)
-	switch {
-	case errors.Is(err, scanner.ErrBusy):
-		return nil, &Error{Status: http.StatusConflict, Key: KeyBusy}
-	case errors.Is(err, duplicates.ErrRunning):
-		return nil, &Error{Status: http.StatusConflict, Key: KeyRunning}
-	case errors.Is(err, duplicates.ErrGone):
-		return nil, &Error{Status: http.StatusNotFound, Key: KeyGone}
-	case errors.Is(err, duplicates.ErrNotInGroup):
-		return nil, &Error{Status: http.StatusBadRequest, Key: KeyNotInGroup}
-	case errors.Is(err, duplicates.ErrChanged):
-		return nil, &Error{Status: http.StatusConflict, Key: KeyChanged, Detail: err.Error()}
-	case errors.Is(err, duplicates.ErrMove):
-		return nil, &Error{Status: http.StatusConflict, Key: KeyMoveFailed, Detail: err.Error()}
-	case err != nil:
+	group := r.PathValue("id")
+	return s.resolved(r, func(whileIdle func(func() error) error) (duplicates.Resolved, error) {
+		return s.duplicates.Resolve(s.ctx, group, req.Keep, whileIdle)
+	})
+}
+
+// KeepRequest is POST /duplicates/keep.
+type KeepRequest struct {
+	Keep string `json:"keep"`
+	Drop string `json:"drop"`
+}
+
+// duplicateKeep keeps one of two songs that are the same whatever their tags
+// say, which no search has to have found.
+func (s *Server) duplicateKeep(r *http.Request, _ *caller) (any, error) {
+	var req KeepRequest
+	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	// The albums the moved songs leave are regrouped by a scan, once the
-	// decisions stop: a scan right away would refuse the next one.
-	s.scanSoon()
-	return ResolveAnswer{Kept: copyOf(res.Kept), Moved: res.Moved}, nil
+	if req.Keep == "" || req.Drop == "" || req.Keep == req.Drop {
+		return nil, badBody("two songs are needed")
+	}
+	return s.resolved(r, func(whileIdle func(func() error) error) (duplicates.Resolved, error) {
+		return s.duplicates.KeepOneOf(s.ctx, req.Keep, req.Drop, whileIdle)
+	})
+}
+
+// resolved makes a decision and answers what it did, or why it could not.
+func (s *Server) resolved(r *http.Request, decide func(whileIdle func(func() error) error) (duplicates.Resolved, error)) (any, error) {
+	return s.inTurn(r, s.fileGuard, resolveRefusal, func(_ context.Context, guard tagging.Guard) (any, error) {
+		res, err := decide(guard)
+		if err != nil {
+			return nil, err
+		}
+		// The albums the moved songs leave are regrouped by a scan, once the
+		// decisions stop: a scan right away would hold up the next one.
+		s.scanSoon()
+		return ResolveAnswer{Kept: copyOf(res.Kept), Moved: res.Moved}, nil
+	})
+}
+
+func resolveRefusal(err error) error {
+	switch {
+	case errors.Is(err, scanner.ErrBusy):
+		return &Error{Status: http.StatusConflict, Key: KeyBusy}
+	case errors.Is(err, duplicates.ErrRunning):
+		return &Error{Status: http.StatusConflict, Key: KeyRunning}
+	case errors.Is(err, duplicates.ErrGone):
+		return &Error{Status: http.StatusNotFound, Key: KeyGone}
+	case errors.Is(err, duplicates.ErrNotInGroup):
+		return &Error{Status: http.StatusBadRequest, Key: KeyNotInGroup}
+	case errors.Is(err, duplicates.ErrApart):
+		return &Error{Status: http.StatusConflict, Key: KeyApart}
+	case errors.Is(err, duplicates.ErrChanged):
+		return &Error{Status: http.StatusConflict, Key: KeyChanged, Detail: err.Error()}
+	case errors.Is(err, duplicates.ErrMove):
+		return &Error{Status: http.StatusConflict, Key: KeyMoveFailed, Detail: err.Error()}
+	}
+	return err
 }
 
 // Resolution is a decision whose plays connect has yet to carry: the

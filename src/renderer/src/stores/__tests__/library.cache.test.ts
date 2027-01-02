@@ -70,9 +70,9 @@ function makeAlbum(id: string): Album {
  * an hour on a Subsonic server, so this is how a test picks the stale or
  * the fresh branch. No account is logged in under test, so the record key
  * is the bare field name (see fieldKey()). Schema defaults to the current
- * one (2 for the artists/albums that gained a sort name); pass 1 to stand
+ * one (3 for the songs that gained their credits); pass 1 to stand
  * in for a record written by an older Beacon. */
-function seedCache(field: string, value: unknown[], ageMs: number, schema = 2): void {
+function seedCache(field: string, value: unknown[], ageMs: number, schema = 3): void {
   cache.set(field, { items: value, fetchedAt: Date.now() - ageMs, schema })
 }
 
@@ -341,13 +341,31 @@ describe('library caching', () => {
       // cache predates the sort name the A-Z bar files them by.)
       const library = useLibraryStore()
       seedLegacyBlob('songs', [makeSong('cached')], 0)
-      const search3 = vi.fn().mockResolvedValue({ songs: [], totalRecordCount: null })
+      let answer!: (page: unknown) => void
+      const search3 = vi.fn(() => new Promise((resolve) => (answer = resolve)))
       stubClient({ search3 })
 
       await library.fetchAllSongs()
+      expect(library.allSongs.map((s) => s.id)).toEqual(['cached'])
+
+      // However young it is: its songs lack what this version reads (every
+      // genre), so it is refreshed behind what is shown.
+      await vi.waitFor(() => expect(search3).toHaveBeenCalled())
+      answer({ songs: [makeSong('fresh')], totalRecordCount: null })
+      await flushPromises()
+      expect(library.allSongs.map((s) => s.id)).toEqual(['fresh'])
+    })
+
+    it('leaves a fresh song cache of this version alone', async () => {
+      const library = useLibraryStore()
+      seedCache('songs', [makeSong('cached')], 5 * 60 * 1000)
+      const search3 = vi.fn()
+      stubClient({ search3 })
+
+      await library.fetchAllSongs()
+      await flushPromises()
 
       expect(library.allSongs.map((s) => s.id)).toEqual(['cached'])
-      // Still fresh, so nothing was re-fetched behind it either.
       expect(search3).not.toHaveBeenCalled()
     })
 

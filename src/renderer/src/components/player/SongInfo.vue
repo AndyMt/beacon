@@ -12,7 +12,10 @@
     @click="hasPlayable && $router.push('/now-playing')"
     @contextmenu="onContextMenu"
   >
-    <cover-art v-if="currentSong" :cover-art-id="currentSong.coverArtId" :size="48" class="cover" />
+    <div v-if="currentSong" class="cover">
+      <cover-art :cover-art-id="currentSong.coverArtId" :size="48" />
+      <fade-countdown />
+    </div>
     <cover-art
       v-else-if="playbackStore.radioStation"
       :radio-favicon="radioFavicon"
@@ -30,6 +33,7 @@
       @click="onLabelsClick"
     >
       <preview-status />
+      <fade-status />
       <div class="text-body-medium">
         {{
           currentSong?.title ??
@@ -42,6 +46,7 @@
         v-if="currentSong"
         :credit="currentSong.artist"
         :artist-id="currentSong.artistId"
+        :credits="currentSong.credits"
         class="text-body-small text-medium-emphasis artist-link"
       />
       <!-- Station name, not the ICY tag — swapped with the top label above
@@ -112,7 +117,11 @@
           <template #prepend><v-icon icon="mdi-album" size="small" /></template>
           <v-list-item-title>{{ $t('library.goToAlbum') }}</v-list-item-title>
         </v-list-item>
-        <go-to-artist-items :credit="currentSong.artist" :artist-id="currentSong.artistId" />
+        <go-to-artist-items
+          :credit="currentSong.artist"
+          :artist-id="currentSong.artistId"
+          :credits="currentSong.credits"
+        />
       </template>
       <context-menu-section :label="$t('library.menuDetails')" />
       <v-list-item @click="copyArtistTitle">
@@ -154,6 +163,8 @@ import AddToPlaylistSubmenu from '@/components/library/AddToPlaylistSubmenu.vue'
 import RatingItem from '@/components/library/RatingItem.vue'
 import CreatePlaylistDialog from '@/components/library/CreatePlaylistDialog.vue'
 import PreviewStatus from './PreviewStatus.vue'
+import FadeCountdown from './FadeCountdown.vue'
+import FadeStatus from './FadeStatus.vue'
 import { copyToClipboard } from '@/services/clipboard'
 
 export default {
@@ -161,6 +172,8 @@ export default {
   components: {
     ArtistCredit,
     CoverArt,
+    FadeCountdown,
+    FadeStatus,
     GoToArtistItems,
     PreviewStatus,
     TileContextMenu,
@@ -330,6 +343,7 @@ export default {
 }
 
 .cover {
+  position: relative;
   flex-shrink: 0;
 }
 

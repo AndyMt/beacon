@@ -20,7 +20,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from core.paths import data_dir
 from core.store import installation, installation_secrets, section
@@ -87,9 +87,19 @@ def normalize_base_url(url: str) -> str:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ExternalSourceError("The address must start with http:// or https://")
-    if parts.query or parts.fragment:
+    # Not parts.query and parts.fragment: those are empty for a lone "#", which
+    # would still cut off whatever is joined on.
+    if "?" in url or "#" in url:
         raise ExternalSourceError("The address must not contain ? or #")
     return url
+
+
+def leaves_folder(path: str) -> bool:
+    """Whether `path` climbs out of the folder it is joined to, however often
+    it is encoded: the app on the other side may decode it again."""
+    while (decoded := unquote(path)) != path:
+        path = decoded
+    return ".." in re.split(r"[/\\]", path)
 
 
 def _clean(entry: object) -> dict | None:
@@ -238,6 +248,11 @@ def remove_source(source_id: str) -> bool:
 def _origin(url: str) -> tuple:
     parts = urlsplit(url)
     return (parts.scheme, parts.hostname, parts.port)
+
+
+def same_app(url: str, other: str) -> bool:
+    """Whether both addresses lead to the same server."""
+    return _origin(url.strip()) == _origin(other.strip())
 
 
 def resolve_app_url(config: dict, url: str) -> str:

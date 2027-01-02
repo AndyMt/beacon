@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import {
+  accountOffsetTaker,
   pullLyricsOffsets,
   pushOffset,
   readStoredOffset,
@@ -19,6 +20,12 @@ const put = () =>
     .mocked(fetchConnect)
     .mock.calls.filter(([, options]) => options?.method === 'PUT')
     .map(([, options]) => (options!.body as { offsets: Record<string, number> }).offsets)
+
+const sentSheets = () =>
+  vi
+    .mocked(fetchConnect)
+    .mock.calls.filter(([, options]) => options?.method === 'PUT')
+    .map(([, options]) => (options!.body as { sheets: object }).sheets)
 
 function serverHas(offsets: Record<string, number>) {
   vi.mocked(fetchConnect).mockImplementation(async (_path, options) =>
@@ -57,11 +64,78 @@ describe('lyrics corrections', () => {
     expect(put()).toEqual([])
   })
 
+  it('takes over what the account says about one song, but takes nothing away', () => {
+    writeStoredOffset('s1', 9)
+    accountOffsetTaker('s1')(null)
+    accountOffsetTaker('s1')(undefined)
+    expect(readStoredOffset('s1')).toBe(9)
+    accountOffsetTaker('s1')(1.5)
+    expect(readStoredOffset('s1')).toBe(1.5)
+    accountOffsetTaker('s1')(0)
+    expect(readStoredOffset('s1')).toBe(0)
+  })
+
+  it('keeps a correction made here that the account may not have heard of', async () => {
+    vi.useFakeTimers()
+    const early = accountOffsetTaker('s1')
+    writeStoredOffset('s1', 2)
+    early(1)
+    pushOffset('s1', 2)
+    accountOffsetTaker('s1')(1)
+    let arrived: (answer: unknown) => void
+    vi.mocked(fetchConnect).mockReturnValue(new Promise((resolve) => (arrived = resolve)) as never)
+    await vi.advanceTimersByTimeAsync(1_000)
+    accountOffsetTaker('s1')(1)
+    expect(readStoredOffset('s1')).toBe(2)
+    arrived!({})
+    await vi.advanceTimersByTimeAsync(0)
+    accountOffsetTaker('s1')(1)
+    expect(readStoredOffset('s1')).toBe(1)
+  })
+
+  it('drops what the account answers once somebody else has signed in', () => {
+    const take = accountOffsetTaker('s1')
+    useAuthStore().username = 'bob'
+    take(1.5)
+    expect(readStoredOffset('s1')).toBe(0)
+  })
+
   it('takes back a correction undone elsewhere', async () => {
     writeStoredOffset('s1', 9)
     serverHas({ s1: 0 })
     await pullLyricsOffsets()
     expect(readStoredOffset('s1')).toBe(0)
+  })
+
+  it('knows which lyrics a correction was made for, and that it may not know', async () => {
+    const sheet = { source: 'NetEase', id: '1' }
+    const file = { source: 'file', id: '' }
+    vi.mocked(fetchConnect).mockResolvedValue({
+      offsets: { s1: 1, s2: 2 },
+      sheets: { s1: sheet },
+    } as never)
+    await pullLyricsOffsets()
+    expect([readStoredOffset('s1', sheet), readStoredOffset('s1', file)]).toEqual([1, 0])
+    expect([readStoredOffset('s2', sheet), readStoredOffset('s2', file)]).toEqual([2, 2])
+
+    // Neither answer of an older connect takes that away.
+    serverHas({ s1: 1 })
+    await pullLyricsOffsets()
+    accountOffsetTaker('s1')(1, null)
+    expect(readStoredOffset('s1', file)).toBe(0)
+    accountOffsetTaker('s1')(3, null)
+    expect(readStoredOffset('s1', file)).toBe(3)
+  })
+
+  it('tells the account which lyrics a correction was made for', async () => {
+    vi.useFakeTimers()
+    const sheet = { source: 'NetEase', id: '1' }
+    writeStoredOffset('mine', 2, sheet)
+    await pullLyricsOffsets()
+    pushOffset('s1', 1, sheet)
+    pushOffset('s2', 1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(sentSheets()).toEqual([{ mine: sheet }, { s1: sheet }])
   })
 
   it('sends up what only this device knows', async () => {
@@ -83,6 +157,35 @@ describe('lyrics corrections', () => {
     pushOffset('s1', 3)
     serverHas({ s1: 1 })
     await pullLyricsOffsets()
+    expect(readStoredOffset('s1')).toBe(3)
+  })
+
+  it('does not overwrite a change made and sent while the account was asked', async () => {
+    vi.useFakeTimers()
+    writeStoredOffset('s1', 1)
+    let answer!: (value: unknown) => void
+    vi.mocked(fetchConnect).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)))
+    const pulled = pullLyricsOffsets()
+    writeStoredOffset('s1', 3)
+    pushOffset('s1', 3)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(put()).toEqual([{ s1: 3 }])
+    answer({ offsets: { s1: 1, s2: 2 } })
+    await pulled
+    expect([readStoredOffset('s1'), readStoredOffset('s2')]).toEqual([3, 2])
+  })
+
+  it('does not overwrite a change that was being sent when the account was asked', async () => {
+    vi.useFakeTimers()
+    let arrived!: (value: unknown) => void
+    vi.mocked(fetchConnect).mockReturnValueOnce(new Promise((resolve) => (arrived = resolve)))
+    writeStoredOffset('s1', 3)
+    pushOffset('s1', 3)
+    await vi.advanceTimersByTimeAsync(1_000)
+    serverHas({ s1: 1 })
+    const pulled = pullLyricsOffsets()
+    arrived({})
+    await pulled
     expect(readStoredOffset('s1')).toBe(3)
   })
 
@@ -143,6 +246,20 @@ describe('lyrics corrections', () => {
       refuse(new Error('offline'))
       await vi.advanceTimersByTimeAsync(1_000)
       expect(put().at(-1)).toEqual({ s1: 2 })
+    })
+
+    it('does not send an old value again once a newer one has been sent', async () => {
+      let refuse: (error: Error) => void = () => {}
+      vi.mocked(fetchConnect).mockImplementationOnce(
+        () => new Promise((_resolve, reject) => (refuse = reject)),
+      )
+      pushOffset('s1', 1)
+      await vi.advanceTimersByTimeAsync(1_000)
+      pushOffset('s1', 2)
+      await vi.advanceTimersByTimeAsync(1_000)
+      refuse(new Error('offline'))
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(put()).toEqual([{ s1: 1 }, { s1: 2 }])
     })
 
     it("does not put a failed change among the next account's", async () => {

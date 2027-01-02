@@ -10,6 +10,8 @@ already reports.
 
 from unittest.mock import AsyncMock, patch
 
+from core.claims import claims
+from core.session import RadioStartSupersededError
 from core.stream_format import ProbedStream
 from delivery import AirPlayDelivery, ChromecastDelivery, DlnaDelivery
 from media import SubsonicClient
@@ -632,3 +634,36 @@ def test_a_device_reconnecting_while_paused_does_not_fetch_the_station(client, d
 
     assert r.status_code == 204
     fetch.assert_not_called()
+
+
+def test_a_failed_resume_ends_the_relay_it_started(client, default_session):
+    _cast_then_pause(client, default_session)
+    with (
+        patch.object(AirPlayDelivery, "play", new=AsyncMock(side_effect=OSError("gone"))),
+        patch("core.session.RadioRelay", FakeRelay),
+    ):
+        r = client.post("/resume")
+
+    assert "error" in r.json()
+    assert default_session.radio_relay is None
+
+
+def test_a_station_overtaken_while_connecting_frees_the_speaker(client, default_session):
+    with (
+        patch.object(ChromecastDelivery, "play", new=AsyncMock()) as play,
+        patch.object(
+            type(default_session),
+            "start_radio_relay",
+            AsyncMock(side_effect=RadioStartSupersededError()),
+        ),
+    ):
+        body = _play_url(client).json()
+
+    assert body == {"status": "superseded"}
+    play.assert_not_awaited()
+    assert default_session.state.radio_info is None
+    assert not [
+        name
+        for name in ("TV", "Living Room", "Chromecast")
+        if claims.owner_of("chromecast", name) == default_session.session_id
+    ]

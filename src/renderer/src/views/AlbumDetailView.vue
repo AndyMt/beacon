@@ -85,6 +85,16 @@
               @take-in="download"
               @save="saveFiles"
             />
+            <v-btn
+              v-if="taggable"
+              variant="tonal"
+              rounded="pill"
+              size="large"
+              prepend-icon="mdi-tag-edit-outline"
+              @click="editTags"
+            >
+              {{ $t('tagging.menu') }}
+            </v-btn>
           </div>
         </template>
       </detail-hero>
@@ -112,10 +122,12 @@
 </template>
 
 <script lang="ts">
+import { releaseTypeName } from '@/services/library/releaseTypes'
 import { formatTotalDuration } from '@/services/totalDuration'
 import { useDeezerStore } from '@/stores/deezer'
 import { useLibraryStore } from '@/stores/library'
 import type { Album, Song } from '@/types/library'
+import { emitter } from '@/emitter'
 import { useLinkedServersStore } from '@/stores/linkedServers'
 import { useAuthStore } from '@/stores/auth'
 import { usePlaybackStore } from '@/stores/playback'
@@ -142,6 +154,7 @@ import {
 } from '@/services/library/missingTracks'
 import { useFanartStore } from '@/stores/fanart'
 import { canSaveToDevice, saveToDevice } from '@/services/library/saveToDevice'
+import { canEditTags } from '@/services/library/tagEditing'
 import { useTakeInStore } from '@/stores/takeIn'
 
 // Beyond this many the meta line stops being one line; the first ones are
@@ -186,6 +199,9 @@ export default {
     /** The linked server this album can be downloaded from, '' for none. */
     takeInFrom(): string {
       return this.album ? useTakeInStore().serverFor([this.album.id]) : ''
+    },
+    taggable(): boolean {
+      return !!this.album && canEditTags([this.album.id])
     },
     savable(): boolean {
       return !!this.album && canSaveToDevice([this.album.id])
@@ -237,12 +253,7 @@ export default {
     releaseTypeLabel(): string {
       const types = this.album?.releaseTypes ?? []
       if (!types.length) return this.$t('library.album')
-      return types
-        .map((type) => {
-          const key = `library.releaseTypes.${type.replace(/-/g, '')}`
-          return this.$te(key) ? this.$t(key) : type.charAt(0).toUpperCase() + type.slice(1)
-        })
-        .join(' · ')
+      return types.map((type) => releaseTypeName(type, this.$t, this.$te)).join(' · ')
     },
     /** With the missing tracks shown, a preview takes them in too. */
     previewSongs(): Song[] {
@@ -272,6 +283,10 @@ export default {
   },
   created() {
     this.loadAlbum()
+    emitter.on('tagsChanged', this.refreshAlbum)
+  },
+  beforeUnmount() {
+    emitter.off('tagsChanged', this.refreshAlbum)
   },
   watch: {
     '$route.params.id': 'loadAlbum',
@@ -287,6 +302,38 @@ export default {
     },
   },
   methods: {
+    editTags(): void {
+      if (!this.album) return
+      void this.$router.push({ name: 'tag-album', params: { id: this.album.id } })
+    },
+    /** Tags changed: the same page with the new values, without the empty
+     * moment of loadAlbum(). Two albums that became one have a new id, and
+     * the songs know which. */
+    async refreshAlbum(): Promise<void> {
+      const shown = this.album
+      if (!shown) return
+      try {
+        const album = await this.libraryStore.fetchAlbum(shown.id)
+        if (this.album !== shown) return
+        this.album = album
+        this.edition = null
+        this.showMissing = false
+        if (album.artist !== shown.artist) void this.loadArt(album.artist, album.id)
+        if (album.artist !== shown.artist || album.name !== shown.name) {
+          void this.loadBio(album, album.id)
+        }
+      } catch {
+        const song = shown.songs[0]
+        if (!song) return
+        const albumId = await this.libraryStore
+          .client()
+          .getSongDetails(song.id)
+          .then((detail) => detail.albumId)
+          .catch(() => undefined)
+        if (this.album !== shown || !albumId || albumId === shown.id) return
+        void this.$router.replace(`/albums/${albumId}`)
+      }
+    },
     saveFiles(): void {
       if (!this.album) return
       void saveToDevice({
@@ -351,7 +398,7 @@ export default {
       }
       let art: ArtistArt | null = null
       try {
-        art = await getArtistArt(name)
+        art = await getArtistArt(name, this.libraryStore.namesakeMbid(this.album?.artistId))
       } catch (error) {
         console.error('[album-detail] Fanart.tv lookup failed:', error)
       }
@@ -375,7 +422,7 @@ export default {
       // The page may have moved on to another album while it loaded.
       if (this.artistArt !== art) return
       this.artistArt = { ...art, background: next }
-      rememberBackground(album.artist, next)
+      rememberBackground(album.artist, next, this.libraryStore.namesakeMbid(album.artistId))
     },
     async toggleMissing() {
       if (this.showMissing) {
@@ -458,6 +505,7 @@ export default {
 
 .album-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }

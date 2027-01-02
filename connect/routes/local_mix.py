@@ -11,6 +11,8 @@ it can show the song it is hearing; it asks for that alongside.
 - POST   /stream/local/preview/{player}      start a preview of excerpts
                                              instead (core/preview.py) -
                                              the rest below serves it too
+- POST   /stream/local/mix/{player}/fade     a song picked by hand, faded in
+                                             within the run
 - PUT    /stream/local/mix/{player}/queue    the songs coming up changed
 - POST   /stream/local/mix/{player}/pause    / resume
 - GET    /stream/local/mix/{player}/timeline
@@ -32,9 +34,9 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from core import hls, local_mixes, preview, server_away
+from core import hls, local_mixes, lookups_allowed, preview, server_away
 from core.auth import require_token
 from core.local_mixes import SongEntry
 from core.mix_cast import TransitionSettings, mix_audio, planner_settings, source_url_fn
@@ -46,7 +48,6 @@ from core.streamer import (
     lossy_codec_args,
     lossy_encode_args,
 )
-from lyrics.lookup import first_sung_line
 from media import server_ids
 
 from .local_stream import ALLOWED_BITRATES, LOSSLESS_FORMAT, refuse_byte_resume
@@ -106,6 +107,13 @@ class MixQueue(BaseModel):
     repeat_mode: Literal["off", "all", "one"] = "off"
 
 
+class MixFade(MixQueue):
+    # songs[0] is the one picked.
+    transitions: TransitionSettings
+    # Where the tab is listening.
+    stream_time: float = Field(ge=0.0)
+
+
 def _entries(songs: list[MixSong]) -> list[SongEntry]:
     return [SongEntry(**song.model_dump()) for song in songs]
 
@@ -129,10 +137,11 @@ def _describe(mix: local_mixes.LocalMix) -> dict:
         "epoch": engine.epoch,
         "timeline": engine.timeline.to_json(),
         "end": engine.end_stream_time,
-        "rendered": engine.rendered_time,
+        "next_due": engine.next_due,
         # The rest of "is the next song settled" is in the timeline, read
         # against where the tab is listening - which only the tab knows.
         "next_committed": engine.next_committed,
+        "committed_song_id": item.song_id if (item := engine.committed_item) else None,
         "transitions": engine.transitions(),
     }
 
@@ -172,7 +181,7 @@ async def start_mix(
         LOCAL_LEAD_SECONDS,
         planner_settings(req.transitions),
         paused=req.paused,
-        vocals_fn=first_sung_line,
+        vocals_fn=lookups_allowed.vocals_fn(session),
         away_fn=partial(server_away.is_away, session),
     )
     logger.info(f"[mix] ▶ {mix.engine.first.name} from {position:.1f}s (this device)")
@@ -216,6 +225,30 @@ async def update_mix_queue(
     mix.engine.queue_changed()
     mix.touch()
     return {"status": "ok"}
+
+
+@router.post("/stream/local/mix/{player}/fade")
+async def fade_mix(
+    player: str, req: MixFade, session: SessionState = Depends(require_authenticated_session)
+):
+    """For a tab that cannot play two songs side by side itself. It is heard a
+    lead later, like anything changed inside the run; `fading` false means
+    the tab has to start a new one."""
+    mix = _mix(session, player)
+    seconds = req.transitions.skip_seconds
+    fading = (
+        seconds is not None
+        and mix.engine.settings == planner_settings(req.transitions)
+        and await mix.fade_to(
+            _entries(req.songs),
+            req.repeat_mode,
+            seconds,
+            req.stream_time,
+            req.transitions.skip_beatmix,
+        )
+    )
+    mix.touch()
+    return {**_describe(mix), "fading": fading}
 
 
 @router.post("/stream/local/mix/{player}/pause")

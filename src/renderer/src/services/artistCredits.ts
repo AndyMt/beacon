@@ -49,7 +49,17 @@ export function participants(credit: string): string[] {
  * in it. Both, because the two answer different halves of the same
  * question - "Simon & Garfunkel" is one artist *and* looks like two.
  */
-export function creditedNames(credit: string): string[] {
+export function creditedNames(credit: string): readonly string[] {
+  let names = namesOfCredit.get(credit)
+  if (!names) namesOfCredit.set(credit, (names = readCredit(credit)))
+  return names
+}
+
+// Most of a pass over the catalogue was splitting the same credits again.
+// As many as the library has, plus the few a service or a search brings.
+const namesOfCredit = new Map<string, readonly string[]>()
+
+function readCredit(credit: string): string[] {
   const names = new Set<string>()
   const whole = normalize(credit)
   if (whole) names.add(whole)
@@ -78,9 +88,25 @@ export function creditsArtist(song: Song, artist: Artist): boolean {
   return creditedNames(song.artist).includes(name)
 }
 
+/** The id of the artist `song` credits as `name` (an artistNameKey()), where
+ * the server names its performers one by one. */
+export function creditedId(song: Song, name: string): string | null {
+  return song.credits?.find((credit) => normalize(credit.name) === name)?.id ?? null
+}
+
 /** The lookup key for an artist in a tally built out of creditedNames(). */
 export function artistNameKey(name: string): string {
   return normalize(name)
+}
+
+/** An artistNameKey(). */
+export const VARIOUS_ARTISTS = 'various artists'
+
+/** Whether a name is the one compilations are filed under, which is nobody:
+ * what is "by" them is everything on those albums, whoever it credits.
+ * Some taggers write it in brackets. */
+export function isVariousArtists(name: string): boolean {
+  return normalize(name).replace(/^\[(.*)\]$/, '$1') === VARIOUS_ARTISTS
 }
 
 /** One piece of a credit as shown: an artist to link to, or text to leave as
@@ -110,7 +136,7 @@ export interface CreditPart {
  */
 export function splitCredit(
   credit: string,
-  idByName: ReadonlyMap<string, string>,
+  idByName: Pick<ReadonlyMap<string, string>, 'get' | 'has'>,
   fallbackId: string | null = null,
 ): CreditPart[] {
   const whole = credit.trim()

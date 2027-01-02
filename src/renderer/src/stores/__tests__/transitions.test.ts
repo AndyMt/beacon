@@ -41,6 +41,15 @@ describe('transitions store', () => {
     expect(store.mode).toBe('crossfade')
   })
 
+  it('asks for a song to be mixed in only for that one start, and never for long', () => {
+    const store = useTransitionsStore()
+    store.set({ mode: 'crossfade', crossfadeSeconds: 4 })
+    expect(store.payload).not.toHaveProperty('skip_seconds')
+    expect(store.mixInPayload('crossfade')).toMatchObject({ skip_seconds: 4, skip_beatmix: false })
+    store.set({ crossfadeSeconds: 30 })
+    expect(store.mixInPayload('beatmix')).toMatchObject({ skip_seconds: 6, skip_beatmix: true })
+  })
+
   it('changing one half leaves the other as it was', () => {
     const store = useTransitionsStore()
     store.set({ mode: 'crossfade', crossfadeSeconds: 6 })

@@ -1,11 +1,14 @@
 /** Starting up, restoring the last session, saving, and logging out. */
+import { effectScope, watch } from 'vue'
 import { getAudioEngine } from '@/services/audioEngine'
 import { load as loadStreamQuality } from '@/services/streamQuality'
+import { usePartyStore } from '../party'
 import { useAuthStore } from '../auth'
 import { useConnectStore } from '../connect'
 import { useEqualizerStore } from '../equalizer'
 import { useDrawersStore } from '../drawers'
 import { useRadioMetadataStore } from '../radioMetadata'
+import * as connectPlayback from '@/services/connect/playback'
 import type { ConnectStatus } from '@/services/connect/types'
 import type { Song } from '@/types/library'
 import { initMediaSession, reassertActionHandlers } from '@/services/mediaSession'
@@ -22,13 +25,20 @@ import {
 import { loadReplayGain } from '@/services/playback/replayGainSetting'
 import { markQueueRestored } from '@/services/playback/serverQueueSync'
 import {
+  announceNowPlaying,
   autoplayExhaustedSeedIds,
+  cancelPendingStart,
   localRadioChangeGuard,
+  localSongChangeGuard,
+  pausePendingStart,
   playHereRequest,
   positionTracker,
+  resolveSongs,
+  songFromStatus,
 } from './shared'
 import { runtime } from './shared'
 import type { PlaybackContext } from './context'
+import { PLAYBACK_WATCH_DEPTH } from './state'
 
 // Edge-detects status.ended's false→true transition across SSE updates
 // (module-level: the SSE subscription in init() is set up once per app
@@ -89,10 +99,11 @@ export interface LifecycleActions {
   init(): void
   wireAudioEngine(): void
   applyCastStatus(status: ConnectStatus | null): void
+  adoptFade(status: ConnectStatus): void
   startBackgroundTimers(): void
   persistOnChange(): void
   restoreFromStorage(): void
-  adoptServerQueue(songs: Song[], index: number, position: number): void
+  adoptServerQueue(songs: Song[], index: number, position: number): Promise<boolean>
   persistNow(): void
   attemptLocalResumeAfterAuth(): void
   decideLocalResume(): void
@@ -188,6 +199,7 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
     engine.onPlaying = () => reassertActionHandlers()
     engine.onExternalPause = () => {
       if (this.isCasting) return
+      pausePendingStart()
       if (this.radioStation) this.pauseLocalRadio()
       else getLocalMix().pause()
       this.isPlaying = false
@@ -303,6 +315,7 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
       const now = performance.now()
       positionTracker.record(status.elapsed, now)
       this.localPosition = positionTracker.extrapolate(now, this.positionClamp)
+      this.adoptFade(status)
     }
     // connect started a song over by itself (repeat-one, or a repeat-all
     // queue of one): same id as before, but a new listen to count.
@@ -312,11 +325,44 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
     seenSongStarts = status.song_starts
     // Not over a preview, whose positions are mid-song - before this
     // client may even have taken it up (adoptCastPreview()).
-    if (!status.preview) this.checkScrobbleThreshold()
+    // Nor while this client still shows another song, as one that was asleep
+    // does: that song would be counted by the position of this one.
+    const showsAnother = !!status.current_song && status.current_song.id !== this.currentSong?.id
+    if (!status.preview && !showsAnother) this.checkScrobbleThreshold()
 
     void this.reconcileFromStatus(status)
 
     if (endedEdge.update(status.ended) === 'rising') void this.advanceOnSongEnd()
+  },
+
+  /** Takes up from connect's status whether another song is about to fade in
+   * over the one heard - picked here, or by another client on this cast. */
+  adoptFade(status: ConnectStatus): void {
+    // Our own pick is on its way: this tick was built before connect had it.
+    if (localSongChangeGuard.hasAny()) return
+    if (status.starts_in == null || !status.current_song) {
+      this.fadingOut = null
+      const announced = runtime.pickToAnnounce
+      runtime.pickToAnnounce = null
+      if (announced !== null && status.current_song?.id === announced) announceNowPlaying(announced)
+      return
+    }
+    runtime.fadesInAt = performance.now() + status.starts_in * 1000
+    const id = status.current_song.id
+    // Before the queue moves on in reconcileFromStatus(), so that the song
+    // still heard is still at hand.
+    const song =
+      this.currentSong?.id === id ? this.currentSong : this.queue.find((s) => s.id === id)
+    this.fadingOut = {
+      song: song ?? songFromStatus(status.current_song),
+      startsIn: status.starts_in,
+    }
+    if (song) return
+    // Not in this client's queue, which is a new list already: what the
+    // status says of it will do until the server has said the rest.
+    void resolveSongs([id], []).then((resolved) => {
+      if (resolved && this.fadingOut?.song.id === id) this.fadingOut.song = resolved[0]!
+    })
   },
 
   /** App-lifetime timers. Each is a no-op while it has nothing to do, so
@@ -328,6 +374,9 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
     // running for the app's whole lifetime rather than starting/stopping
     // it around every play/pause/cast-toggle.
     setInterval(() => {
+      if (this.isCasting && this.isPlaying && this.fadingOut?.startsIn != null) {
+        this.fadingOut.startsIn = Math.max(0, (runtime.fadesInAt - performance.now()) / 1000)
+      }
       if (!this.isCasting || !this.isPlaying || !positionTracker.hasAnchor()) return
       this.localPosition = positionTracker.extrapolate(performance.now(), this.positionClamp)
     }, 200)
@@ -362,19 +411,20 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
     // detached: true — this must outlive whatever component happened to
     // call init() (App.vue never unmounts in practice, but this shouldn't
     // depend on that).
-    this.$subscribe(
-      () => {
-        if (persistTimer) return
-        persistTimer = setTimeout(() => {
-          persistTimer = null
-          // Signing in names the account before it is in: written then,
-          // the store's empty boot state would land on that account's
-          // snapshot just before reloadAccountScoped() reads it back.
-          if (useAuthStore().authenticated) this.persistNow()
-        }, 1000)
-      },
-      { detached: true },
-    )
+    const schedule = (): void => {
+      if (persistTimer) return
+      persistTimer = setTimeout(() => {
+        persistTimer = null
+        // Signing in names the account before it is in: written then,
+        // the store's empty boot state would land on that account's
+        // snapshot just before reloadAccountScoped() reads it back.
+        if (useAuthStore().authenticated) this.persistNow()
+      }, 1000)
+    }
+    this.$subscribe(schedule, { detached: true, deep: PLAYBACK_WATCH_DEPTH })
+    // The songs themselves (a heart, a rating, a play counted), which that
+    // depth leaves out. In a scope of its own for the same reason as detached.
+    effectScope(true).run(() => watch(() => this.queueJson, schedule))
   },
 
   /** Reads the last session's queue/position snapshot from localStorage
@@ -414,12 +464,29 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
 
   /** Takes over the queue another app saved on the server (see
    * services/playback/serverQueueSync.ts) - in its order, at its song
-   * and position, loaded but not playing - whatever was playing here
-   * stops. Not while casting. */
-  adoptServerQueue(songs: Song[], index: number, position: number): void {
+   * and position, loaded but not playing - whatever was playing, here or
+   * on the speakers, stops. False if the speakers did not take it, with
+   * the queue put back. */
+  async adoptServerQueue(songs: Song[], index: number, position: number): Promise<boolean> {
+    cancelPendingStart()
+    if (this.isCasting && this.isPlaying) {
+      // connect only loads a paused song, it does not silence the speakers.
+      // Before the queue changes here: the status this pause brings still
+      // carries the old one, and would put it back.
+      try {
+        await connectPlayback.pause()
+      } catch (error) {
+        console.error('[playback] Pausing the speakers failed:', error)
+        return false
+      }
+    }
+    const { queue, originalQueue, currentIndex, shuffle } = this
+    const party = usePartyStore()
+    const wishes = party.waitingWishes()
     this.leaveRadio()
     this.isPlaying = false
     this.preview = null
+    this.fadingOut = null
     autoplayExhaustedSeedIds.clear()
     // The order is the other app's, already shuffled or not; Beacon's own
     // shuffle would claim an original order it doesn't have.
@@ -427,25 +494,45 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
     this.originalQueue = [...songs]
     this.queue = [...songs]
     this.currentIndex = index
+    party.carryOver(wishes, index)
     this.localPosition = position
     const song = this.currentSong
-    if (!song) return
+    if (!song) return false
     this.duration = song.duration
-    this.startLocalSong(song, position, false)
+    if (!this.isCasting) {
+      this.startLocalSong(song, position, false)
+      return true
+    }
+    const adopted = this.queue
+    let taken = false
+    try {
+      taken = await this.startCurrent(position, true)
+    } catch (error) {
+      console.error('[playback] The speakers did not take the queue:', error)
+    }
+    // Something else was started or adopted meanwhile.
+    if (this.queue !== adopted) return false
+    if (taken) {
+      // Status ticks went on reporting the previous song until now.
+      this.duration = song.duration
+      this.localPosition = position
+    } else {
+      Object.assign(this, { queue, originalQueue, currentIndex, shuffle })
+    }
+    return taken
   },
 
   persistNow(): void {
-    savePersisted({
-      queue: this.queue,
-      originalQueue: this.originalQueue,
+    savePersisted(this.queueJson, {
       currentIndex: this.currentIndex,
       radioStation: this.radioStation,
       shuffle: this.shuffle,
       repeatMode: this.repeatMode,
       volume: this.volume,
-      // Never the preview's: a reload is back on the queue's song.
-      localPosition: this.preview ? this.preview.resumeAt : this.localPosition,
-      countedSongId: runtime.scrobbledSongId,
+      // Never the preview's: a reload is back on the queue's song. Nor that
+      // of a song on its way out, which the queue has left already.
+      localPosition: this.queuedPosition,
+      countedSongId: this.fadingOut ? null : runtime.scrobbledSongId,
     })
     // Not just this.isPlaying — resumeLocalPlayback() (the only reader of
     // this) needs to know whether *local* playback specifically was
@@ -516,6 +603,7 @@ export const lifecycleActions: LifecycleActions & ThisType<PlaybackContext> = {
    * cast target alone, since a physical speaker doesn't care which
    * account is signed into this window. */
   resetForLogout(): void {
+    cancelPendingStart()
     // Before the session goes: connect would otherwise keep rendering
     // this tab's mix for nobody, under the old account.
     getLocalMix().stop()

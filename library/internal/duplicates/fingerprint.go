@@ -3,8 +3,11 @@ package duplicates
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"math/bits"
 	"os/exec"
@@ -86,9 +89,20 @@ func (c *Chromaprint) Keep(songs []store.DuplicateCandidate) {
 // length allows (extra silence at the start shifts one fingerprint against
 // the other), or else how much of the shorter is found in the longer.
 func (c *Chromaprint) Match(ctx context.Context, a, b store.DuplicateCandidate) bool {
-	fa, fb := c.fingerprint(ctx, a), c.fingerprint(ctx, b)
-	if len(fa) == 0 || len(fb) == 0 {
-		return false
+	same, _ := c.Heard(ctx, a, b)
+	return same
+}
+
+// Heard is Match, with an error where a file could not be read just now,
+// which says nothing about the songs.
+func (c *Chromaprint) Heard(ctx context.Context, a, b store.DuplicateCandidate) (bool, error) {
+	fa, err := c.fingerprint(ctx, a)
+	if err != nil {
+		return false, err
+	}
+	fb, err := c.fingerprint(ctx, b)
+	if err != nil || len(fa) == 0 || len(fb) == 0 {
+		return false, err
 	}
 	diff := a.Duration - b.Duration
 	if diff < 0 {
@@ -96,9 +110,27 @@ func (c *Chromaprint) Match(ctx context.Context, a, b store.DuplicateCandidate) 
 	}
 	maxShift := int((diff + durationTolerance) / fingerprintItemSeconds)
 	if fingerprintError(fa, fb, maxShift) <= maxFingerprintError {
-		return true
+		return true, nil
 	}
-	return editShare(fa, fb) >= minEditShare
+	return editShare(fa, fb) >= minEditShare, nil
+}
+
+// Likeness is how much of the shorter of two songs is found in the longer,
+// from 0 to 1, and negative where one of them has no fingerprint. An error is
+// a file that could not be read just now.
+func (c *Chromaprint) Likeness(ctx context.Context, a, b store.DuplicateCandidate) (float64, error) {
+	fa, err := c.fingerprint(ctx, a)
+	if err != nil {
+		return 0, err
+	}
+	fb, err := c.fingerprint(ctx, b)
+	if err != nil {
+		return 0, err
+	}
+	if min(len(fa), len(fb)) < editWindow {
+		return -1, nil
+	}
+	return editShare(fa, fb), nil
 }
 
 // MatchRemembered is Match for a song whose file is gone: its fingerprint
@@ -111,8 +143,8 @@ func (c *Chromaprint) MatchRemembered(ctx context.Context, remembered, b store.D
 	if len(fa) == 0 {
 		return false
 	}
-	fb := c.fingerprint(ctx, b)
-	if len(fb) == 0 {
+	fb, err := c.fingerprint(ctx, b)
+	if err != nil || len(fb) == 0 {
 		return false
 	}
 	diff := remembered.Duration - b.Duration
@@ -122,26 +154,41 @@ func (c *Chromaprint) MatchRemembered(ctx context.Context, remembered, b store.D
 	return fingerprintError(fa, fb, int((diff+durationTolerance)/fingerprintItemSeconds)) <= maxFingerprintError
 }
 
-func (c *Chromaprint) fingerprint(ctx context.Context, s store.DuplicateCandidate) []uint32 {
+// fingerprint is nil for a song that has none to compare; an error is a file
+// that cannot be read now, and is not kept.
+func (c *Chromaprint) fingerprint(ctx context.Context, s store.DuplicateCandidate) ([]uint32, error) {
 	c.probe.Do(func() { c.available = c.hasChromaprint() })
 	if !c.available {
-		return nil
+		return nil, nil
 	}
 	key := fingerprintKey{s.ID, s.Mtime, s.Size}
 	c.mu.Lock()
 	if fp, ok := c.cache[key]; ok {
 		c.mu.Unlock()
-		return fp
+		return fp, nil
 	}
 	c.mu.Unlock()
 
-	fp, err := c.compute(ctx, ondisk.Path(s.LibraryPath, s.Path))
-	if ctx.Err() != nil {
-		return nil
+	at := ondisk.Path(s.LibraryPath, s.Path)
+	fp, err := c.whole(ctx, at, s.Duration)
+	if err != nil {
+		// Once more, now that the file is known to be readable.
+		if unread := ondisk.ReadWhole(ctx, at); unread != nil {
+			return nil, unread
+		}
+		if fp, err = c.whole(ctx, at, s.Duration); err != nil && ctx.Err() == nil {
+			// Not the file's doing: ffmpeg was not there or was stopped, or
+			// the share dropped out again.
+			if exit := (*exec.ExitError)(nil); errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) || (errors.As(err, &exit) && !exit.Exited()) {
+				return nil, err
+			}
+			if unread := ondisk.ReadWhole(ctx, at); unread != nil {
+				return nil, unread
+			}
+		}
 	}
-	if err == nil && float64(len(fp))*fingerprintItemSeconds+fingerprintRunUp < s.Duration*minFingerprintCoverage {
-		err = fmt.Errorf("covers %.0f s of %.0f s", float64(len(fp))*fingerprintItemSeconds, s.Duration)
-		fp = nil
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -152,7 +199,15 @@ func (c *Chromaprint) fingerprint(ctx context.Context, s store.DuplicateCandidat
 		c.cache = map[fingerprintKey][]uint32{}
 	}
 	c.cache[key] = fp
-	return fp
+	return fp, nil
+}
+
+func (c *Chromaprint) whole(ctx context.Context, path string, duration float64) ([]uint32, error) {
+	fp, err := c.compute(ctx, path)
+	if err == nil && float64(len(fp))*fingerprintItemSeconds+fingerprintRunUp < duration*minFingerprintCoverage {
+		return nil, fmt.Errorf("covers %.0f s of %.0f s", float64(len(fp))*fingerprintItemSeconds, duration)
+	}
+	return fp, err
 }
 
 // FingerprintArgs are the arguments that fingerprint a file: its first
@@ -161,6 +216,45 @@ func (c *Chromaprint) fingerprint(ctx context.Context, s store.DuplicateCandidat
 func FingerprintArgs(path string) []string {
 	return []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-i", path,
 		"-vn", "-map", "0:a:0", "-ac", "2", "-f", "chromaprint", "-fp_format", "raw", "-"}
+}
+
+// LookupFingerprintArgs are the arguments for the fingerprint AcoustID
+// looks a song up by: of its first two minutes, as fpcalc makes it, in the
+// compressed form.
+func LookupFingerprintArgs(path string) []string {
+	return []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-i", path,
+		"-vn", "-map", "0:a:0", "-t", "120", "-ac", "2", "-f", "chromaprint", "-fp_format", "base64", "-"}
+}
+
+// ErrTooShort: a song of up to three seconds has nothing to recognise it by.
+var ErrTooShort = errors.New("too short for a fingerprint")
+
+// noItems: a fingerprint starts with its algorithm and the number of its
+// items, which is all there is of an empty one.
+func noItems(value string) bool {
+	head, err := base64.RawURLEncoding.DecodeString(value[:min(len(value), 8)])
+	return err == nil && len(head) >= 4 && head[1] == 0 && head[2] == 0 && head[3] == 0
+}
+
+// CanFingerprint is whether ffmpeg is one that can: many are built without.
+func CanFingerprint(ffmpeg string) bool {
+	return (&Chromaprint{FFmpeg: ffmpeg, Log: slog.New(slog.DiscardHandler)}).hasChromaprint()
+}
+
+// LookupFingerprint is that fingerprint of a file, never empty.
+func LookupFingerprint(ctx context.Context, ffmpeg, path string) (string, error) {
+	out, err := exec.CommandContext(ctx, ffmpeg, LookupFingerprintArgs(path)...).Output()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	value := strings.TrimSpace(string(out))
+	if err == nil && value == "" {
+		err = errors.New("nothing to be heard")
+	}
+	if err == nil && noItems(value) {
+		return "", ErrTooShort
+	}
+	return value, err
 }
 
 func (c *Chromaprint) compute(ctx context.Context, path string) ([]uint32, error) {

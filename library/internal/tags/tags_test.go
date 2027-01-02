@@ -82,6 +82,14 @@ func TestTheReleaseCommentIsTheVersionAlsoUnderItsID3Name(t *testing.T) {
 	}
 }
 
+func TestAVinylsNumberIsItsSide(t *testing.T) {
+	for value, want := range map[string]string{"A1": "A1", " b12/20 ": "B12", "AA": "AA", "7": "", "": "", "n/a": "", "NO": "", "Side A": "", "A1b": ""} {
+		if tr := Parse(map[string][]string{"TRACKNUMBER": {value}}); tr.TrackSide != want {
+			t.Errorf("%q: side %q, want %q", value, tr.TrackSide, want)
+		}
+	}
+}
+
 func TestNumbersDatesAndGenres(t *testing.T) {
 	tr := Parse(map[string][]string{
 		"TRACKNUMBER":  {"03/12"},
@@ -195,6 +203,23 @@ func TestFoldStripsMarksOnlyFromLatinGreekAndCyrillic(t *testing.T) {
 	} {
 		if got := Fold(in); got != want {
 			t.Errorf("Fold(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLyricsUnderAnotherName(t *testing.T) {
+	for _, c := range []struct {
+		raw  map[string][]string
+		want string
+	}{
+		{map[string][]string{"LYRICS": {"a"}, "SYNCEDLYRICS": {"b"}}, "a"},
+		{map[string][]string{"LYRICS": {""}, "SYNCEDLYRICS": {"b"}, "UNSYNCEDLYRICS": {"c"}}, "b"},
+		{map[string][]string{"UNSYNCEDLYRICS": {"c"}, "LYRICS:ENG": {"d"}}, "c"},
+		{map[string][]string{"LYRICS:ENG": {"d"}, "LYRICS:DEU": {"e"}, "LYRICS:": {""}}, "e"},
+		{map[string][]string{"LYRICIST": {"f"}}, ""},
+	} {
+		if got := Parse(c.raw).Lyrics; got != c.want {
+			t.Errorf("%v: %q", c.raw, got)
 		}
 	}
 }

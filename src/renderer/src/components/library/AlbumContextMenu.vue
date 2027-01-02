@@ -18,6 +18,10 @@
       <template #prepend><v-icon icon="mdi-playlist-plus" size="small" /></template>
       <v-list-item-title>{{ $t('common.addToQueue') }}</v-list-item-title>
     </v-list-item>
+    <v-list-item :disabled="heardByGuests" @click="preview">
+      <template #prepend><v-icon icon="mdi-headphones" size="small" /></template>
+      <v-list-item-title>{{ $t('library.preview') }}</v-list-item-title>
+    </v-list-item>
     <!-- Each heading below names a kind of action rather than breaking
        - up a long list - see docs/styleguide.md's context-menu section
        - for the four the app uses and what belongs in each. -->
@@ -28,6 +32,17 @@
       @create="createPlaylist"
       @select="addToPlaylist"
     />
+    <!-- Writes into the files (TagAlbumView.vue) or moves them
+       - (RenameDialog.vue): an administrator of
+       - Beacon's own library only. -->
+    <v-list-item v-if="taggable" @click="editTags">
+      <template #prepend><v-icon icon="mdi-tag-edit-outline" size="small" /></template>
+      <v-list-item-title>{{ $t('tagging.menu') }}</v-list-item-title>
+    </v-list-item>
+    <v-list-item v-if="taggable" @click="renameFiles">
+      <template #prepend><v-icon icon="mdi-folder-edit-outline" size="small" /></template>
+      <v-list-item-title>{{ $t('tagging.rename.menu') }}</v-list-item-title>
+    </v-list-item>
     <!-- The album's files, into the library's trash (DeleteSongsDialog.vue
        - asks first): an administrator of Beacon's own library only. -->
     <v-list-item v-if="deletable" @click="askToDelete">
@@ -73,11 +88,14 @@ import ContextMenuSection from './ContextMenuSection.vue'
 import AddToPlaylistSubmenu from './AddToPlaylistSubmenu.vue'
 import RatingItem from './RatingItem.vue'
 import CreatePlaylistDialog from './CreatePlaylistDialog.vue'
+import { previewHeardByGuests } from '@/services/playback/previewAvailability'
 import { serverOf } from '@/services/serverIds'
 import { canDeleteFromOwnLibrary } from '@/services/library/songDeletion'
+import { canEditTags } from '@/services/library/tagEditing'
 import { useLibraryStore } from '@/stores/library'
 import { canSaveToDevice, saveToDevice } from '@/services/library/saveToDevice'
 import { useTakeInStore } from '@/stores/takeIn'
+import { loadForPreview } from '@/services/playback/previewLoading'
 import { usePlaybackStore } from '@/stores/playback'
 import { emitter } from '@/emitter'
 import type { Album, Song } from '@/types/library'
@@ -97,8 +115,14 @@ export default {
     goToAlbum: { type: Boolean, default: false },
   },
   computed: {
+    heardByGuests(): boolean {
+      return previewHeardByGuests()
+    },
     deletable(): boolean {
       return canDeleteFromOwnLibrary([this.album.id])
+    },
+    taggable(): boolean {
+      return canEditTags([this.album.id])
     },
     savable(): boolean {
       return canSaveToDevice([this.album.id])
@@ -138,6 +162,10 @@ export default {
       // pinFirst: false, peek - the same call AlbumCard's cover click makes.
       if (songs) await usePlaybackStore().playSongList(songs, 0, false, songs.length > 1)
     },
+    async preview(): Promise<void> {
+      const songs = await loadForPreview(async () => (await this.withSongs()) ?? [])
+      if (songs) await usePlaybackStore().startPreview(songs)
+    },
     async playNext(): Promise<void> {
       const songs = await this.withSongs()
       if (songs) usePlaybackStore().queueNext(songs)
@@ -159,6 +187,12 @@ export default {
       if (!songs) return
       const dialog = this.$refs.createDialog as { open: (ids: string[]) => void } | undefined
       dialog?.open(songs.map((song) => song.id))
+    },
+    editTags(): void {
+      void this.$router.push({ name: 'tag-album', params: { id: this.album.id } })
+    },
+    renameFiles(): void {
+      emitter.emit('renameFiles', { albums: [this.album.id], name: this.album.name })
     },
     askToDelete(): void {
       emitter.emit('deleteSongs', { albums: [this.album.id], name: this.album.name })

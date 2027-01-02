@@ -1,4 +1,5 @@
 /** Casting: handing over to the speakers, and following what connect reports. */
+import { keptIfSame } from '@/services/playback/queueOps'
 import {
   levelForJoiningSpeaker,
   resetGroupAnchor,
@@ -16,15 +17,18 @@ import type { ConnectDeviceRef, ConnectStatus } from '@/services/connect/types'
 import { emitter } from '@/emitter'
 import { i18n } from '@/i18n'
 import { createKeyedGuard } from '@/services/playback/keyedGuard'
+import { calculateReplayGain } from '@/services/replayGain'
 import { diffCastQueue } from '@/services/playback/queueReconcile'
 import { resolveRadioStation } from '@/services/playback/radioStation'
 import { getLocalMix } from '@/services/playback/localMix'
 import {
+  cancelPendingStart,
   localSongChangeGuard,
   localRadioChangeGuard,
   playHereRequest,
   resolveSongs,
   positionTracker,
+  runtime,
 } from './shared'
 import type { PlaybackContext } from './context'
 
@@ -68,7 +72,9 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
    * Nothing more is needed to join — the same tick carries the play state
    * and position, and reconcileFromStatus() the queue and station. */
   yieldToCastPlayback(): void {
+    cancelPendingStart()
     this.preview = null
+    this.fadingOut = null
     getAudioEngine().stop()
     getLocalMix().stop()
     // Both belonged to the element that just let go, and nothing refills
@@ -150,7 +156,11 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
     // cleared again and simply stayed on the player bar.
     this.leaveRadio()
 
-    await this.adoptCastPreview(status)
+    // Awaited only where there is a preview: applyCastStatus() has just
+    // taken over the new song's position, and an await before its index
+    // lets the app render the old song at 0:00 - Now Playing then took the
+    // next song's card down and built it, cover included, anew.
+    if (status.preview || this.preview) await this.adoptCastPreview(status)
     await this.adoptCastQueue(status)
   },
 
@@ -175,6 +185,7 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
     if (this.shuffle !== status.shuffle) this.shuffle = status.shuffle
     if (this.repeatMode !== status.repeat_mode) this.repeatMode = status.repeat_mode
     this.mixNextLocked = status.next_locked
+    this.mixLockedSongIds = keptIfSame(this.mixLockedSongIds, status.locked_song_ids ?? null)
     this.mixTransitions = status.transitions ?? []
     // Same treatment, and for a sharper reason: the backend tops the
     // queue up on its own from this flag (see routes/stream.py's
@@ -202,6 +213,14 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
       this.currentIndex = status.current_song_index
       void this.maybeAutoplay()
       return
+    }
+
+    // The song itself may already be known where only the rest of the queue
+    // changed (connect topping it up as a song begins): moved on to at once,
+    // for the same reason as in reconcileFromStatus().
+    const index = status.current_song_index
+    if (this.queue[index] && this.queue[index].id === remoteQueueIds[index]) {
+      this.currentIndex = index
     }
 
     const key = `${remoteQueueIds.join(',')}|${remoteOriginalIds.join(',')}`
@@ -361,6 +380,11 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
     // this, picking a cast target while paused silently resumed playback
     // the user had deliberately paused.
     const wasPlaying = this.isPlaying
+    const setup = { paused: false }
+    runtime.pendingCast = setup
+    // A song still on its way here stays silent: the speakers take over.
+    if (runtime.pendingStart) runtime.pendingStart.paused = true
+    if (getLocalMix().starting) getLocalMix().pause()
     if (this.radioStation) {
       // Radio dispatches even when paused, unlike the track branch below
       // — see connectPlayback.play()'s `paused` option for why, and for
@@ -380,7 +404,7 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
         // check/docstring) — nothing actually changed here, so isPlaying
         // stays whatever it already was instead of guessing.
         if (response.status === 'superseded') return
-        if (wasPlaying) {
+        if (wasPlaying && !setup.paused) {
           this.isPlaying = true
         } else {
           await connectPlayback.pause()
@@ -389,10 +413,12 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
       }
       if (force) await play(true)
       else await connect.withTakeoverHandling(play)
-    } else if (this.currentSong) {
-      const song = this.currentSong
-      const startPosition = this.localPosition
-      const gain = this.replayGainMultiplier
+    } else if (this.queuedSong) {
+      // The queue's, not the one heard: a song waiting to fade in is what
+      // starts there, from its beginning.
+      const song = this.queuedSong
+      const startPosition = this.queuedPosition
+      const gain = calculateReplayGain(song, this.replayGainSettings)
       const {
         fullQueue,
         queueIndex,
@@ -404,6 +430,7 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
       } = this.castQueuePayload
       const play = async (f: boolean) => {
         if (this.isPlaying) getAudioEngine().pause() // local pauses, connect takes over
+        const loadOnly = !wasPlaying || setup.paused
         const response = await connectPlayback.play(song.id, {
           targets,
           startPosition,
@@ -426,11 +453,18 @@ export const castActions: CastActions & ThisType<PlaybackContext> = {
           // be a dispatch followed by connectPlayback.pause() below,
           // which the speaker plays an audible moment of — see that
           // option's own comment.
-          paused: !wasPlaying,
+          paused: loadOnly,
         })
         // See the radio branch's identical check above.
         if (response.status === 'superseded') return
-        this.isPlaying = wasPlaying
+        if (this.fadingOut) {
+          this.fadingOut = null
+          this.localPosition = startPosition
+          runtime.scrobbledSongId = null
+        }
+        // Paused here while the speakers were still being asked.
+        if (!loadOnly && setup.paused) await connectPlayback.pause()
+        this.isPlaying = wasPlaying && !setup.paused
       }
       if (force) await play(true)
       else await connect.withTakeoverHandling(play)

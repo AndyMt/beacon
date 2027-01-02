@@ -6,7 +6,7 @@
     <!-- The canvas is put in from script: it outlives this component
      - (see services/milkdrop/parking.ts). -->
     <div ref="stage" class="milkdrop__stage" :class="{ 'milkdrop__stage--ready': ready }" />
-    <div class="milkdrop__corner">
+    <div class="milkdrop__corner" data-over-picture>
       <!-- The last preset keeps running while the next one loads; this
        - says that a change is on its way. -->
       <transition name="milkdrop-label">
@@ -53,6 +53,9 @@ import {
 import { ORBIT_LENGTH, ORBIT_SAMPLER, orbitsFor } from '@/services/milkdrop/orbits'
 import { BlaKeeper } from '@/services/milkdrop/bla'
 import { LineLayer, showLines } from '@/services/milkdrop/lineLayer'
+import { LyricLayer, type LyricNow } from '@/services/milkdrop/lyricLayer'
+import { LogoShelf } from '@/services/milkdrop/lyricLogo'
+import { wordsToLetter } from '@/services/milkdrop/lyricTitle'
 import { PictureFade, type FadePicture } from '@/services/milkdrop/pictureFade'
 import { i18n } from '@/i18n'
 import {
@@ -62,15 +65,31 @@ import {
   type ZoomText,
   type MilkdropCaption,
 } from '@/services/milkdrop/captions'
-import { nextStep } from '@/services/milkdrop/pacing'
+import {
+  LyricPicture,
+  drawsLyrics,
+  lyricShape,
+  showLyric,
+  type LyricsAs,
+} from '@/services/milkdrop/lyricPicture'
+import { PictureWatch, type Area } from '@/services/milkdrop/lyricPlace'
+import { nextStep, stepSeconds } from '@/services/milkdrop/pacing'
 import { renderSize } from '@/services/milkdrop/renderSize'
 import { RenderScale } from '@/services/milkdrop/resolution'
-import { isDemandingPreset, loadPresetFile } from '@/services/milkdrop/presets'
+import { isDemandingPreset, isMadeForLyrics, loadPresetFile } from '@/services/milkdrop/presets'
 import { compilePresetShaders } from '@/services/milkdrop/shaderCompile'
 import { showBeat, type BeatNow } from '@/services/milkdrop/beatSignal'
 import { BeatSource } from '@/services/milkdrop/liveBeats'
 import { keepLoopsRolled } from '@/services/milkdrop/loops'
-import { clearStarting, markTooHeavy, noteStarting } from '@/services/milkdrop/deviceLimits'
+import {
+  clearStarting,
+  clearTrouble,
+  knownPixels,
+  markTooHeavy,
+  noteStarting,
+  noteTrouble,
+  rememberPixels,
+} from '@/services/milkdrop/deviceLimits'
 import { park, unpark } from '@/services/milkdrop/parking'
 import type { PresetShaders } from 'butterchurn'
 
@@ -89,6 +108,8 @@ const SILENCE = new Uint8Array(WAVEFORM_SAMPLES).fill(128)
 // Drawn this many frames, a preset has started: a hang would have come
 // before (see services/milkdrop/deviceLimits.ts).
 const STARTED_FRAMES = 60
+// About a minute: whatever was wrong the last time was not the preset.
+const PROVEN_FRAMES = 3600
 // A preset loaded before is back within a frame or two: saying it is on
 // its way only past this keeps that from flickering.
 const PREPARING_DELAY_MS = 400
@@ -114,14 +135,23 @@ interface Runtime {
    * accent without compiling anything. */
   programs: PresetShaders<WebGLProgram> | null
   presetName: string
-  /** Frames drawn of the preset on screen, up to STARTED_FRAMES. */
+  /** Whether the preset on screen is noted as starting (deviceLimits.ts). */
+  noted: boolean
+  /** Frames drawn of the preset on screen, up to PROVEN_FRAMES. */
   framesDrawn: number
   /** Whether the preset on screen was found too heavy here already. */
   gaveUp: boolean
   /** When the next step is due (see services/milkdrop/pacing.ts). */
   nextStepAt: number
+  /** When the last step was drawn. */
+  lastStepAt: number | null
+  /** For how long it has drawn, in milliseconds: the lyrics' clock, which a
+   * pause must stop. */
+  drawnFor: number
   /** The cover being fetched, so a song change can call it off. */
   coverLoad: AbortController | null
+  /** The artists' logos as drawings, for this song and the next. */
+  logos: LogoShelf
   /** The cover and the accent, each faded over from the last. */
   coverFade: PictureFade
   accentFade: PictureFade
@@ -141,6 +171,14 @@ interface Runtime {
   bla: BlaKeeper
   /** Lines a preset draws in its shader (see lineLayer.ts). */
   lines: LineLayer
+  /** The line being sung, in the picture (see lyricLayer.ts). */
+  lyrics: LyricLayer
+  /** The same, for a preset that draws it itself (see lyricPicture.ts). */
+  lyricPicture: LyricPicture
+  /** Where in the picture there is room for a line (see lyricPlace.ts). */
+  watch: PictureWatch
+  drawsLyrics: boolean
+  lyricsAs: LyricsAs | undefined
   labelIsName: boolean
   /** The song's analysed beat, or the one heard live (see liveBeats.ts). */
   beats: BeatSource
@@ -163,6 +201,11 @@ export default {
       type: String as PropType<string | null>,
       default: null,
     },
+    /** The address of the artist's logo, for a preset that draws it: null
+     * for none, undefined while it is being looked up. */
+    logo: { type: String as PropType<string | null | undefined>, default: undefined },
+    /** The next song's, to have it ready. */
+    nextLogo: { type: String as PropType<string | null>, default: null },
     /** The song's cover, for the presets that work it into the picture
      * (see services/milkdrop/textures.ts). */
     cover: {
@@ -193,8 +236,27 @@ export default {
       type: Function as PropType<(() => BeatNow | null) | null>,
       default: null,
     },
+    /** Whether to say, under a preset made for them, that the lyrics can be
+     * switched on. */
+    hintAtLyrics: {
+      type: Function as PropType<(() => boolean) | null>,
+      default: null,
+    },
+    /** The song's title when there is nothing sung to letter; asked every
+     * frame too. */
+    songTitle: {
+      type: Function as PropType<(() => LyricNow | null) | null>,
+      default: null,
+    },
+    /** The line being sung, read every frame; null for none. */
+    lyric: {
+      type: Function as PropType<(() => LyricNow | null) | null>,
+      default: null,
+    },
   },
   emits: {
+    /** The hint to switch the lyrics on is up. */
+    'lyrics-hint': () => true,
     /** `key` is more than this device can draw; it is remembered as such
      * here, and another preset should take its place. */
     'too-heavy': (key: string) => typeof key === 'string',
@@ -221,10 +283,14 @@ export default {
         compile: null,
         programs: null,
         presetName: '',
+        noted: false,
         framesDrawn: 0,
         gaveUp: false,
         nextStepAt: 0,
+        lastStepAt: null,
+        drawnFor: 0,
         coverLoad: null,
+        logos: new LogoShelf(),
         coverFade: new PictureFade(COVER_SIZE, PICTURE_FADE_MS),
         accentFade: new PictureFade(1, PICTURE_FADE_MS),
         presetData: null,
@@ -235,6 +301,11 @@ export default {
         renderScale: null,
         bla: new BlaKeeper(),
         lines: new LineLayer(),
+        lyrics: new LyricLayer(),
+        lyricPicture: new LyricPicture(),
+        watch: new PictureWatch(),
+        drawsLyrics: false,
+        lyricsAs: undefined,
         labelIsName: false,
         beats: new BeatSource(),
         heard: null,
@@ -259,6 +330,12 @@ export default {
   watch: {
     preset(key: string | null) {
       void this.showPreset(key)
+    },
+    logo() {
+      this.keepLogos()
+    },
+    nextLogo() {
+      this.keepLogos()
     },
     'cover.key'() {
       void this.showCover(this.cover)
@@ -311,7 +388,9 @@ export default {
     this.rt.frame = requestAnimationFrame(this.tick)
   },
   beforeUnmount() {
+    this.rememberSize()
     this.rt.coverLoad?.abort()
+    this.rt.logos.keep([])
     this.rt.coverFade.dispose()
     this.rt.accentFade.dispose()
     this.rt.compile?.abort()
@@ -321,12 +400,15 @@ export default {
     if (this.rt.presetKey) clearStarting(this.rt.presetKey)
     cancelAnimationFrame(this.rt.frame)
     showLines(null)
+    showLyric(null)
+    this.rt.lyricPicture.clear()
     clearTimeout(this.rt.labelTimer)
     clearTimeout(this.rt.preparingTimer)
     this.rt.observer?.disconnect()
     if (this.rt.visualizer && this.rt.analyser) {
       this.rt.visualizer.disconnectAudio(this.rt.analyser)
     }
+    this.rt.lyrics.clear()
     // Kept, with every preset it compiled, for the next time Milkdrop
     // shows; parking hands back the GPU memory it draws into.
     if (this.rt.visualizer && this.rt.canvas && this.rt.audio) {
@@ -358,10 +440,23 @@ export default {
       analyser.getByteTimeDomainData(this.rt.heard)
       return this.rt.heard
     },
-    canvasSize(): { width: number; height: number } {
+    canvasSize(fixedScale?: number): { width: number; height: number } {
       const rect = (this.$refs.stage as HTMLElement).getBoundingClientRect()
-      const scale = this.rt.renderScale?.scale ?? 1
-      return renderSize(rect.width, rect.height, window.devicePixelRatio * scale)
+      const scale = fixedScale ?? this.rt.renderScale?.scale ?? 1
+      return renderSize(rect.width, rect.height, window.devicePixelRatio, scale)
+    },
+    /** The scale `key` ran at here the last time, in this window's size. */
+    knownScale(key: string): number | null {
+      const pixels = knownPixels(key)
+      if (pixels === null) return null
+      const { width, height } = this.canvasSize(1)
+      return Math.sqrt(pixels / (width * height))
+    },
+    /** Keeps the size the preset on screen got to, for its next start. */
+    rememberSize(): void {
+      const { presetKey, canvas, framesDrawn, gaveUp } = this.rt
+      if (!presetKey || !canvas || gaveUp || framesDrawn < STARTED_FRAMES) return
+      if (isDemandingPreset(presetKey)) rememberPixels(presetKey, canvas.width * canvas.height)
     },
     resize(): void {
       const visualizer = this.rt.visualizer
@@ -374,6 +469,24 @@ export default {
       canvas.height = height
       visualizer.setRendererSize(width, height, { pixelRatio: 1 })
     },
+    /** What Now Playing shows over the picture - it marks those elements
+     * with `data-over-picture`. */
+    coveredAreas(): Area[] {
+      const stage = this.$refs.stage as HTMLElement
+      const picture = stage.getBoundingClientRect()
+      const over = (stage.closest('.now-playing') ?? this.$el).querySelectorAll(
+        '[data-over-picture]',
+      )
+      return Array.from(over as NodeListOf<HTMLElement>, (element) => {
+        const box = element.getBoundingClientRect()
+        return {
+          left: (box.left - picture.left) / picture.width,
+          top: (box.top - picture.top) / picture.height,
+          right: (box.right - picture.left) / picture.width,
+          bottom: (box.bottom - picture.top) / picture.height,
+        }
+      })
+    },
     tick(now: number): void {
       this.rt.frame = requestAnimationFrame(this.tick)
       const next = nextStep(now, this.rt.nextStepAt)
@@ -384,22 +497,51 @@ export default {
       // shows a picture instead of a black canvas; showPreset asks for one
       // again for a preset picked while paused.
       if (!this.rt.visualizer || !this.rt.presetKey) return
-      if (!this.playing && this.ready) return
+      if (!this.playing && this.ready) {
+        // Drawn and at rest: closed by force now, it was not the preset.
+        if (this.rt.noted) clearStarting(this.rt.presetKey)
+        this.rt.noted = false
+        return
+      }
+      if (!this.rt.noted && this.rt.framesDrawn < STARTED_FRAMES) {
+        noteStarting(this.rt.presetKey)
+        this.rt.noted = true
+      }
+      const elapsedTime = stepSeconds(now, this.rt.lastStepAt)
+      this.rt.lastStepAt = now
+      this.rt.drawnFor += elapsedTime * 1000
       this.rt.renderScale?.begin()
       const waveform = this.waveform ? (this.waveform() ?? SILENCE) : null
-      showBeat(
-        this.rt.beats.at(
-          this.beat?.() ?? null,
-          now,
-          this.newSamples(waveform),
-          this.rt.analyser?.context.sampleRate ?? CAST_SAMPLE_RATE,
-        ),
+      const beat = this.rt.beats.at(
+        this.beat?.() ?? null,
+        now,
+        this.newSamples(waveform),
+        this.rt.analyser?.context.sampleRate ?? CAST_SAMPLE_RATE,
       )
+      showBeat(beat)
       showLines(this.drawLines)
+      const lyric = this.words()
+      const canvas = this.rt.canvas
+      showLyric(
+        this.rt.drawsLyrics && canvas
+          ? this.rt.lyricPicture.step(
+              this.rt.visualizer,
+              lyric,
+              this.rt.drawnFor,
+              lyricShape(this.rt.lyricsAs, canvas.width, canvas.height),
+              {
+                aspect: canvas.width / canvas.height,
+                map: this.rt.watch.map,
+                covered: this.coveredAreas,
+              },
+            )
+          : null,
+      )
       if (waveform) {
         // Mono: connect decodes one channel. Frames come at ~43/s, so a
         // frame at 60 Hz sometimes draws the same samples twice.
         this.rt.visualizer.render({
+          elapsedTime,
           audioLevels: {
             timeByteArray: waveform,
             timeByteArrayL: waveform,
@@ -407,12 +549,21 @@ export default {
           },
         })
       } else {
-        this.rt.visualizer.render()
+        this.rt.visualizer.render({ elapsedTime })
       }
+      if (lyric && canvas && this.rt.lyricsAs === 'halo') this.rt.watch.look(canvas, now)
+      this.rt.lyrics.draw(
+        this.rt.visualizer,
+        this.rt.drawsLyrics ? null : lyric,
+        this.rt.drawnFor,
+        beat,
+      )
       if (this.rt.renderScale?.end(now) != null) this.resize()
       if (this.rt.renderScale?.overloaded) this.giveUp()
-      if (this.rt.framesDrawn < STARTED_FRAMES && ++this.rt.framesDrawn === STARTED_FRAMES) {
-        clearStarting(this.rt.presetKey)
+      if (this.rt.framesDrawn < PROVEN_FRAMES) {
+        this.rt.framesDrawn++
+        if (this.rt.framesDrawn === STARTED_FRAMES) clearStarting(this.rt.presetKey)
+        if (this.rt.framesDrawn === PROVEN_FRAMES) clearTrouble(this.rt.presetKey)
       }
       this.rt.bla.update(this.rt.visualizer)
       const caption = currentCaption(this.rt.visualizer, this.rt.captions)
@@ -426,6 +577,17 @@ export default {
       // Only on a change: most frames move the factor less than it shows.
       if (changed) this.zoom = zoomText
       this.ready = true
+    },
+    /** The line being sung, or the title for a preset that letters it. */
+    words(): LyricNow | null {
+      const lyric = this.lyric?.() ?? null
+      if (this.rt.lyricsAs !== 'lettering') return lyric
+      const logo = typeof this.logo === 'string' ? this.rt.logos.get(this.logo) : this.logo
+      return wordsToLetter(lyric, this.songTitle?.() ?? null, logo)
+    },
+    /** Has the logos ready for a preset that draws them. */
+    keepLogos(): void {
+      this.rt.logos.keep(this.rt.lyricsAs === 'lettering' ? [this.logo, this.nextLogo] : [])
     },
     async showPreset(key: string | null): Promise<void> {
       if (!key || key === this.rt.presetKey) return
@@ -465,13 +627,22 @@ export default {
         }
         this.rt.bla.reset(this.rt.visualizer, orbits)
         this.rt.visualizer.loadPreset(loaded, blend, programs)
+        this.rememberSize()
         this.rt.presetKey = key
         this.rt.programs = programs
         this.rt.presetName = file.name
         this.rt.framesDrawn = 0
+        this.rt.noted = true
         this.rt.gaveUp = false
-        if (this.rt.renderScale?.presetChanged(isDemandingPreset(key)) != null) this.resize()
+        const demanding = isDemandingPreset(key)
+        const known = demanding ? this.knownScale(key) : null
+        if (this.rt.renderScale?.presetChanged(demanding, known) != null) this.resize()
         this.rt.presetData = preset
+        this.rt.drawsLyrics = file.lyricsAs !== undefined || drawsLyrics(preset)
+        this.rt.lyricsAs = file.lyricsAs
+        this.keepLogos()
+        this.rt.lyricPicture.clear()
+        this.rt.watch.clear()
         this.rt.captions = file.captions
         this.rt.caption = null
         this.rt.reportsZoom = file.reportsZoom === true
@@ -517,13 +688,14 @@ export default {
       const key = this.rt.presetKey
       if (key && !this.rt.gaveUp) {
         this.rt.gaveUp = true
-        markTooHeavy(key)
+        noteTrouble(key)
         clearStarting(key)
         this.$emit('too-heavy', key)
       }
     },
     /** Closed normally: not a hang. */
     pageHidden(): void {
+      this.rememberSize()
       if (this.rt.presetKey) clearStarting(this.rt.presetKey)
     },
     /** The accent, for the presets that draw in it. The waveform's colour
@@ -596,6 +768,10 @@ export default {
       if (this.rt.labelIsName) this.rt.pendingCaption = caption
       else this.showLabel(caption, false)
     },
+    wantsLyrics(): boolean {
+      const key = this.rt.presetKey
+      return key !== null && isMadeForLyrics(key) && this.hintAtLyrics?.() === true
+    },
     showLabel(caption: MilkdropCaption, isName: boolean): void {
       this.labelText = caption.text
       this.labelVisible = true
@@ -606,6 +782,11 @@ export default {
         this.rt.pendingCaption = null
         if (pending) {
           this.showLabel(pending, false)
+          return
+        }
+        if (this.rt.labelIsName && this.wantsLyrics()) {
+          this.showLabel({ text: i18n.global.t('milkdrop.lyricsHint') }, false)
+          this.$emit('lyrics-hint')
           return
         }
         this.labelVisible = false

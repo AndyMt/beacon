@@ -1,6 +1,6 @@
 [project]
 name = "beacon-connect"
-version = "2.1.0"
+version = "2.2.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -17,6 +17,7 @@ dependencies = [
     "pylibrb>=0.1.2",
     "pyopenssl>=26.4.0",
     "python-dotenv>=1.2.2",
+    "pyyaml>=6.0.3",
     "soco>=0.31.0",
     "zeroconf>=0.150.0",
 ]
@@ -99,6 +100,7 @@ timeout = 60
 addopts = "-m 'not live'"
 markers = [
     "live: hits real third-party APIs and media servers over the network; excluded by default, run with `-m live`",
+    "real_session_ids: /config gives each account its own session instead of the tests' one",
 ]
 
 [tool.coverage.run]

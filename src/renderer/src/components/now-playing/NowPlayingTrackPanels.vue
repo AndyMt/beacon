@@ -1,5 +1,6 @@
 <template>
   <transition-group
+    ref="panels"
     name="next-up"
     tag="div"
     class="now-playing__panels"
@@ -10,29 +11,21 @@
       'now-playing__panels--start': alignStart,
       'now-playing__panels--mini-cover': miniCover,
     }"
-    @before-leave="lockLeaveWidth"
+    @before-leave="pinLeaving"
   >
     <div
       v-for="panel in source.panels"
       :key="panel.key"
       class="now-playing__panel"
+      data-over-picture
       :class="{ 'now-playing__panel--chevrons': panel.kind === 'chevrons' }"
     >
       <next-up-marker v-if="panel.kind === 'chevrons'" :size="compact ? 30 : 44" />
       <template v-else>
-        <!-- The small cover stands in for the hidden artwork, so clicking
-         - it brings the artwork back - the toolbar's toggle, where the eye
-         - already is. Only the playing song's: the next one announced
-         - beside it is not what would appear. Not under Milkdrop either,
-         - which keeps the artwork hidden. -->
-        <button
-          v-if="(corner || miniCover) && panel.song && isPlaying(panel) && !source.milkdrop.active"
-          type="button"
-          class="now-playing__mini-art-button"
-          :aria-label="$t('nowPlaying.showArtworkLarge')"
-          :title="$t('nowPlaying.showArtworkLarge')"
-          @click="source.toggleArtwork()"
-        >
+        <!-- One cover for the playing song and the next one alike: when the
+         - next becomes the current, a cover of its own per case would be
+         - replaced, and load again in the middle of the slide. -->
+        <div v-if="(corner || miniCover) && panel.song" class="now-playing__mini-art-frame">
           <component
             :is="source.cover"
             :cover-art-id="panel.song.coverArtId"
@@ -40,30 +33,45 @@
             :size="miniArtSize || 72"
             class="cover-shadow now-playing__mini-art"
           />
-        </button>
-        <component
-          :is="source.cover"
-          v-else-if="(corner || miniCover) && panel.song"
-          :cover-art-id="panel.song.coverArtId"
-          :src="panel.song.coverUrl"
-          :size="miniArtSize || 72"
-          class="cover-shadow now-playing__mini-art"
-        />
+          <!-- The small cover stands in for the hidden artwork, so clicking
+           - it brings the artwork back - the toolbar's toggle, where the eye
+           - already is. Only the playing song's: the next one announced
+           - beside it is not what would appear. Not under Milkdrop either,
+           - which keeps the artwork hidden. -->
+          <button
+            v-if="isPlaying(panel) && !source.milkdrop.active"
+            type="button"
+            class="now-playing__mini-art-button"
+            :aria-label="$t('nowPlaying.showArtworkLarge')"
+            :title="$t('nowPlaying.showArtworkLarge')"
+            @click="source.toggleArtwork()"
+          />
+        </div>
         <div
           ref="info"
           class="now-playing__info"
-          :class="{ 'now-playing__info--favorite': offersFavorite(panel) }"
+          :class="{ 'now-playing__info--actions': offersActions(panel) }"
         >
           <!-- The phone's heart, beside the song that is playing. Out of the
            - flow: the stage sizes the artwork by this block's height. -->
           <v-btn
-            v-if="offersFavorite(panel)"
+            v-if="offersActions(panel) && source.capabilities.favorite"
             :icon="panel.song?.starred ? 'mdi-heart' : 'mdi-heart-outline'"
             :color="panel.song?.starred ? 'primary' : undefined"
             variant="text"
             :aria-label="$t(panel.song?.starred ? 'library.unstar' : 'library.star')"
             class="now-playing__favorite"
             @click="source.toggleFavorite()"
+          />
+          <!-- What a long press on the song offers in the queue, playlists
+           - included, for anyone who does not think to look there. -->
+          <v-btn
+            v-if="offersActions(panel) && source.capabilities.songMenu"
+            icon="mdi-dots-vertical"
+            variant="text"
+            :aria-label="$t('common.moreActions')"
+            class="now-playing__more"
+            @click="source.openSongMenu()"
           />
           <div class="eyebrow-label">
             {{ panel.eyebrow }}
@@ -146,10 +154,17 @@
 </template>
 
 <script lang="ts">
+import { markRaw, type ComponentPublicInstance } from 'vue'
 import { nowPlayingSourceMixin } from '@/components/now-playing/useSource'
 import NextUpMarker from './NextUpMarker.vue'
 import NextUpTransitionLabel from './NextUpTransitionLabel.vue'
 import type { NowPlayingPanel } from './source'
+
+interface PanelBox {
+  left: number
+  top: number
+  width: number
+}
 
 export default {
   name: 'NowPlayingTrackPanels',
@@ -184,6 +199,8 @@ export default {
       // shrinks with the title. See observeInfo()/measureInfo().
       infoObserver: null as ResizeObserver | null,
       miniArtSize: 0,
+      // Where each panel stood before the last change - see pinLeaving().
+      panelBoxes: markRaw(new Map<Element, PanelBox>()),
     }
   },
   computed: {
@@ -200,6 +217,7 @@ export default {
     // the new one.
     'source.panels': {
       handler() {
+        this.measurePanels()
         void this.$nextTick(() => this.observeInfo())
       },
     },
@@ -214,11 +232,11 @@ export default {
     /** On the upright phone only (sideways is the car mount, where a stray
      * tap should not change the library), and only on the song that is
      * playing. */
-    offersFavorite(panel: NowPlayingPanel): boolean {
+    offersActions(panel: NowPlayingPanel): boolean {
       return (
         this.compact &&
         !this.landscape &&
-        this.source.capabilities.favorite &&
+        (this.source.capabilities.favorite || this.source.capabilities.songMenu) &&
         this.isPlaying(panel)
       )
     },
@@ -254,11 +272,31 @@ export default {
       const info = this.currentInfoEl()
       if (info) this.miniArtSize = Math.round(info.getBoundingClientRect().height)
     },
-    /** Locks a leaving panel's width before it is taken out of the flow (see
-     * the next-up leave class), so it fades at the size it had rather than
-     * collapsing to its content. */
-    lockLeaveWidth(el: Element): void {
-      ;(el as HTMLElement).style.width = `${el.getBoundingClientRect().width}px`
+    /** Notes where the panels stand while the DOM is still the old one (the
+     * watcher runs before the patch). Too late in before-leave: with two
+     * panels leaving, the first is out of the flow by the time the second is
+     * asked, which has moved into its place. */
+    measurePanels(): void {
+      this.panelBoxes.clear()
+      const root = (this.$refs.panels as ComponentPublicInstance | undefined)?.$el as
+        HTMLElement | undefined
+      for (const panel of Array.from(root?.children ?? []) as HTMLElement[]) {
+        this.panelBoxes.set(panel, {
+          left: panel.offsetLeft,
+          top: panel.offsetTop,
+          width: panel.getBoundingClientRect().width,
+        })
+      }
+    },
+    /** Holds a leaving panel where it stood and at the width it had once it
+     * is out of the flow (see the next-up leave class), so it fades in place. */
+    pinLeaving(el: Element): void {
+      const box = this.panelBoxes.get(el)
+      if (!box) return
+      const { style } = el as HTMLElement
+      style.left = `${box.left}px`
+      style.top = `${box.top}px`
+      style.width = `${box.width}px`
     },
   },
 }
@@ -295,6 +333,10 @@ export default {
   align-items: flex-end;
   gap: 16px;
   text-align: left;
+  /* Layers of their own from the start: Firefox made them only as the slide
+   * began, and with Milkdrop running the cover flickered as if it loaded
+   * again. */
+  will-change: transform, opacity;
 }
 
 /* The "next" marker between the two panels (NextUpMarker). In the accent, which
@@ -351,23 +393,36 @@ export default {
 /* The next panel appears to the right near the end of a track; on the change
  * the old current fades out while the next moves left into its place. The
  * move is the FLIP a transition-group gives the keyed panel whose position
- * changed; the leaving panel is taken out of the flow (its width locked by
- * lockLeaveWidth) so the next can actually move into the gap it leaves. */
-.next-up-enter-active,
-.next-up-leave-active {
+ * changed; the leaving panels are taken out of the flow (held in place by
+ * pinLeaving) so the next can actually move into the gap they leave. They go
+ * the way the next one comes, and faster, so it does not slide across text
+ * that is still readable. */
+.next-up-enter-active {
   transition:
     opacity 0.5s ease,
     transform 0.5s ease;
 }
 
-.next-up-move {
+.next-up-leave-active {
+  transition:
+    opacity 0.25s ease-out,
+    transform 0.25s ease-out;
+}
+
+/* Not on a leaving panel: half a pixel of rounding counts as a move, and
+ * this transition would replace the fade, making the panel vanish at once. */
+.next-up-move:not(.next-up-leave-active) {
   transition: transform 0.5s ease;
 }
 
-.next-up-enter-from,
-.next-up-leave-to {
+.next-up-enter-from {
   opacity: 0;
   transform: translateX(24px);
+}
+
+.next-up-leave-to {
+  opacity: 0;
+  transform: translateX(-24px);
 }
 
 .next-up-leave-active {
@@ -381,14 +436,19 @@ export default {
   border-radius: 8px;
 }
 
-.now-playing__mini-art-button {
+.now-playing__mini-art-frame {
+  position: relative;
   flex-shrink: 0;
-  display: block;
+}
+
+/* Laid over the cover rather than around it - see the template. */
+.now-playing__mini-art-button {
+  position: absolute;
+  inset: 0;
   padding: 0;
   border: 0;
   border-radius: 8px;
   background: none;
-  line-height: 0;
   cursor: zoom-in;
 }
 
@@ -502,17 +562,26 @@ export default {
   max-width: 88cqw;
 }
 
-/* Room for the heart on both sides, so the text stays centred. */
-.now-playing__info--favorite {
+/* The heart on the left, the menu on the right, where the song lists have
+ * it. Room on both sides even for one of them alone, so the text stays centred. */
+.now-playing__info--actions {
   position: relative;
   padding-inline: 44px;
 }
 
-.now-playing__favorite {
+.now-playing__favorite,
+.now-playing__more {
   position: absolute;
   top: 50%;
-  right: 0;
   transform: translateY(-50%);
+}
+
+.now-playing__favorite {
+  left: 0;
+}
+
+.now-playing__more {
+  right: 0;
 }
 
 .now-playing__panels--compact .now-playing__title {
@@ -567,12 +636,6 @@ export default {
 
 .now-playing__panels--start .now-playing__info {
   text-align: left;
-}
-
-/* Read from the left, the text has no centre to keep: the heart's room is
- * needed on its own side only. */
-.now-playing__panels--start .now-playing__info--favorite {
-  padding-inline-start: 0;
 }
 
 .now-playing__panels--mini-cover .now-playing__panel {

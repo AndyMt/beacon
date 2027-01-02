@@ -22,6 +22,7 @@ ELSEWHERE = Account("subsonic", "https://other.example", "alice")
 
 NOW = 1_800_000_000
 DAY = 86_400
+BEFORE_JOINING_TWINS = play_history._MIGRATIONS.index(play_history._join_imported_twins)
 
 
 def listen(song_id="s1", **over) -> dict:
@@ -353,7 +354,7 @@ def test_milestones_saved_after_an_import_bring_the_streak_back():
 
 
 def test_an_import_replaces_the_previous_one():
-    play_history.replace_imported(ALICE, "lastfm", [imported(1), imported(2)])
+    play_history.replace_imported(ALICE, "listenbrainz", [imported(1), imported(2)])
     play_history.replace_imported(ALICE, "listenbrainz", [imported(3)])
     assert play_history.summary(ALICE, now=NOW)["timestamps"] == [3]
 
@@ -375,9 +376,29 @@ def test_a_failed_import_write_leaves_the_previous_year():
 
 def test_an_import_leaves_beacons_own_plays_alone():
     play_history.record(ALICE, listen(), now=NOW)
-    play_history.replace_imported(ALICE, "lastfm", [imported(1)])
+    play_history.replace_imported(ALICE, "listenbrainz", [imported(1)])
     play_history.replace_imported(ALICE, "listenbrainz", [imported(2)])
     assert play_history.summary(ALICE, now=NOW)["timestamps"] == [2, NOW]
+
+
+@pytest.mark.parametrize("since", [None, 500])
+def test_no_import_takes_away_what_cannot_be_fetched_again(since):
+    play_history.replace_imported(ALICE, "lastfm", [imported(1000), imported(5000)])
+    kept = play_history.replace_imported(
+        # The first is the same play, noted a little later by the other service.
+        ALICE,
+        "listenbrainz",
+        [imported(1030), imported(9000)],
+        since,
+    )
+    assert kept == 1
+    assert play_history.summary(ALICE, now=NOW)["timestamps"] == [1000, 5000, 9000]
+
+
+def test_an_import_that_found_nothing_replaces_nothing():
+    play_history.replace_imported(ALICE, "listenbrainz", [imported(1)])
+    assert play_history.replace_imported(ALICE, "listenbrainz", []) == 0
+    assert play_history.summary(ALICE, now=NOW)["timestamps"] == [1]
 
 
 def test_import_state_starts_at_none():
@@ -438,9 +459,14 @@ async def _finish(account: Account) -> None:
     await play_history_import._runs[account].task
 
 
+# Read once: a test compares two calls of recent(), which a second passing in
+# between must not tell apart.
+YESTERDAY = int(time.time()) - DAY
+
+
 def recent(seconds: int) -> int:
     """A moment within the year a ListenBrainz name import reaches back."""
-    return int(time.time()) - DAY + seconds
+    return YESTERDAY + seconds
 
 
 async def test_a_finished_import_is_stored_and_not_run_again():
@@ -552,7 +578,8 @@ async def test_an_upstream_failure_is_reported_as_unavailable():
 # ── the routes ───────────────────────────────────────────────────────────
 
 
-def test_routes_need_a_verified_session(client):
+def test_routes_need_a_verified_session(client, default_session):
+    default_session.authenticated = False
     assert client.get("/play-history/summary").status_code == 401
     assert client.get("/play-history/charts").status_code == 401
     assert client.post("/play-history", json=listen()).status_code == 401
@@ -864,7 +891,7 @@ def _wait_for_import(client) -> dict:
 
 
 def test_an_uploaded_export_replaces_the_whole_imported_history(client, signed_in, tmp_path):
-    play_history.replace_imported(ALICE, "lastfm", [imported(3)])
+    play_history.replace_imported(ALICE, "listenbrainz", [imported(3)])
     (tmp_path / "upload").mkdir()
     path = write_export(tmp_path / "upload" / "e.zip", {"2015/3": [export_line(7), export_line(8)]})
     body = Path(path).read_bytes()
@@ -942,7 +969,7 @@ def test_what_an_earlier_import_held_twice_is_joined_once(tmp_path):
             " VALUES ('own2', ?, ?, 'beacon', 'Mine', 'Artist')",
             (account_id, NOW),
         )
-        conn.execute(f"PRAGMA user_version = {len(play_history._MIGRATIONS) - 1}")
+        conn.execute(f"PRAGMA user_version = {BEFORE_JOINING_TWINS}")
     conn.close()
 
     summary = play_history.summary(ALICE, now=NOW)
@@ -965,7 +992,7 @@ def test_joining_earlier_twins_keeps_accounts_apart_and_copes_with_many(tmp_path
             " VALUES (?, ?, ?, 'listenbrainz', ?, 'Artist')",
             [row[:4] for row in rows],
         )
-        conn.execute(f"PRAGMA user_version = {len(play_history._MIGRATIONS) - 1}")
+        conn.execute(f"PRAGMA user_version = {BEFORE_JOINING_TWINS}")
     conn.close()
 
     assert play_history.summary(ALICE, now=NOW)["total"] == 1 + 700

@@ -38,6 +38,8 @@
           class="dupes__cover"
         />
         <span class="dupes__copy-text">
+          <!-- Here the names are what tells the copies apart. -->
+          <span v-if="group.kind === 'sound'" class="dupes__name">{{ nameOf(copy) }}</span>
           <span class="dupes__facts">
             <span
               v-for="fact in factsOf(copy, group)"
@@ -50,6 +52,12 @@
             <span v-if="copy.id === group.suggested" class="dupes__suggested">
               {{ $t('tools.duplicates.suggested') }}
             </span>
+          </span>
+          <span v-if="copy.damaged" class="text-body-small text-warning">
+            {{ $t('tools.duplicates.damaged') }}
+          </span>
+          <span v-if="copy.misnamed" class="text-body-small text-warning">
+            {{ $t('tools.duplicates.misnamed') }}
           </span>
           <span class="text-body-small text-medium-emphasis dupes__copy-path">
             {{ whereOf(copy) }}
@@ -71,8 +79,21 @@
           class="dupes__listen"
           @click.prevent.stop="$emit('listen', copy)"
         />
+        <v-btn
+          v-if="group.kind === 'sound' && copy.albumId"
+          icon="mdi-pencil-outline"
+          variant="text"
+          size="small"
+          :to="{ name: 'tag-album', params: { id: copy.albumId } }"
+          :title="$t('tagging.menu')"
+          :aria-label="`${$t('tagging.menu')}: ${nameOf(copy)}`"
+          class="dupes__listen"
+        />
       </label>
     </div>
+    <p v-if="group.kind === 'sound'" class="text-body-small text-medium-emphasis dupes__losing">
+      {{ $t('tools.duplicates.soundHint') }}
+    </p>
     <!-- Libraries are how songs are given to some accounts and not
        - others: what they had on a copy kept where they cannot see it is
        - gone for them. -->
@@ -89,18 +110,18 @@
         class="dupes__resolve"
         @click="$emit('resolve')"
       >
-        {{ $t('tools.duplicates.keep', { n: group.songs.length - 1 }, group.songs.length - 1) }}
+        {{ $t('tools.duplicates.keep') }}
       </v-btn>
       <v-btn
         variant="text"
         rounded="pill"
-        prepend-icon="mdi-call-split"
+        prepend-icon="mdi-check-all"
         :loading="parting"
         :disabled="acting && !parting"
         class="dupes__apart"
         @click="$emit('apart')"
       >
-        {{ $t('tools.duplicates.apart') }}
+        {{ $t('tools.duplicates.apart', { n: $n(group.songs.length) }, group.songs.length - 1) }}
       </v-btn>
     </div>
   </div>
@@ -185,8 +206,10 @@ export default {
   methods: {
     titleOf(group: DuplicateGroup): string {
       const first = group.songs.find((s) => s.id === group.suggested) ?? group.songs[0]
-      if (!first) return ''
-      return first.artist ? `${first.artist} – ${first.title}` : first.title
+      return first ? this.nameOf(first) : ''
+    },
+    nameOf({ artist, title }: DuplicateCopy): string {
+      return artist ? `${artist} – ${title}` : title
     },
     /** What tells the copies apart, in the order one picks by. Format,
      * bitrate and length always; the rest only where the copies differ,
@@ -315,6 +338,11 @@ export default {
 .dupes__fact--differs {
   font-weight: 600;
   color: rgb(var(--v-theme-on-surface));
+}
+
+.dupes__name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .dupes__copy-path {

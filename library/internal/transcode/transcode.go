@@ -37,7 +37,8 @@ var Formats = map[string]Format{
 	// Opus is 48 kHz whatever goes in.
 	"opus": {Name: "opus", ContentType: "audio/ogg", DefaultKbps: 128, MaxKbps: 510, MaxChannels: 8, MaxSampleRate: 48000,
 		codec: "libopus", muxer: "ogg", suffixes: []string{"opus"}, overhead: 0.05},
-	"aac": {Name: "aac", ContentType: "audio/aac", DefaultKbps: 256, MaxKbps: 512, MaxChannels: 8, MaxSampleRate: 96000,
+	// ADTS, the stream's framing, has no way to say 7.1.
+	"aac": {Name: "aac", ContentType: "audio/aac", DefaultKbps: 256, MaxKbps: 512, MaxChannels: 6, MaxSampleRate: 96000,
 		codec: "aac", muxer: "adts", suffixes: []string{"aac"}, overhead: 0.05},
 	"flac": {Name: "flac", ContentType: "audio/flac", MaxChannels: 8, codec: "flac", muxer: "flac", suffixes: []string{"flac"}},
 }
@@ -54,8 +55,9 @@ type Request struct {
 	AppFormat  string
 	AppMaxKbps int
 	// The file.
-	Suffix string
-	Kbps   int
+	Suffix   string
+	Kbps     int
+	Channels int // 0 for unknown
 }
 
 // Decision is the file (Raw) or a transcode to Format at Kbps (0 for a
@@ -64,8 +66,8 @@ type Decision struct {
 	Raw    bool
 	Format Format
 	Kbps   int
-	// Channels and SampleRate bring a transcode down to them; 0 keeps the
-	// file's.
+	// Channels and SampleRate are what a transcode is brought to; 0 keeps
+	// the file's.
 	Channels, SampleRate int
 	// Constant asks for a constant bit rate, for a length told ahead.
 	Constant bool
@@ -130,8 +132,22 @@ func Decide(q Request) Decision {
 	if f.DefaultKbps == 0 {
 		kbps = 0
 	}
-	kbps, _, _ = f.fit(kbps, 0, 0)
-	return Decision{Format: f, Kbps: kbps}
+	kbps, channels, _ := f.fit(kbps, q.Channels, 0)
+	return Decision{Format: f, Kbps: kbps, Channels: f.bringTo(channels, q.Channels)}
+}
+
+// opusLayouts are the speaker layouts libopus takes, by their number of
+// channels. It refuses every other one, 5.1 with side speakers among them,
+// before its first byte.
+var opusLayouts = []string{"mono", "stereo", "3.0", "quad", "5.0", "5.1", "6.1", "7.1"}
+
+// bringTo is what a Decision's Channels are for a file of so many: 0 where
+// it can stay as it is.
+func (f Format) bringTo(channels, have int) int {
+	if channels == have && (f.Name != "opus" || channels <= 2) {
+		return 0
+	}
+	return channels
 }
 
 func lowest(a, b int) int {
@@ -160,7 +176,14 @@ func Args(path string, d Decision, offset int) []string {
 	if d.Constant && d.Format.Name == "opus" {
 		args = append(args, "-vbr", "off")
 	}
-	if d.Channels > 0 {
+	switch {
+	case d.Format.Name == "opus" && d.Channels > 0 && d.Channels <= len(opusLayouts):
+		// Not -ac: its layout for 3 or 4 channels is one libopus refuses.
+		args = append(args, "-af", "aformat=channel_layouts="+opusLayouts[d.Channels-1])
+	case d.Format.Name == "opus":
+		// How many the file has is not known: the closest layout.
+		args = append(args, "-af", "aformat=channel_layouts="+strings.Join(opusLayouts, "|"))
+	case d.Channels > 0:
 		args = append(args, "-ac", strconv.Itoa(d.Channels))
 	}
 	if d.SampleRate > 0 {

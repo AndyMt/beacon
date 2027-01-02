@@ -14,6 +14,7 @@ to the desktop app and change with it.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -26,13 +27,16 @@ from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from core import (
     account_settings,
+    allowed_servers,
     api_keys,
     app_library,
     audiomuse,
     device_keys,
     external_source,
     linked_servers,
+    lookups_allowed,
     lyrics_offsets,
+    lyrics_sheets,
     mdns,
     media_login,
     milkdrop_presets,
@@ -48,7 +52,7 @@ from core.party import RateLimiter
 from core.server_link import INVALID_KEY_DETAIL, KEY_HEADER
 from core.session import SessionState, require_authenticated_session, session_account
 from core.trusted_proxies import client_ip
-from lyrics.lookup import auto_for_party
+from lyrics.lookup import lyrics_for_apps
 from lyrics.shared import CONNECT_VERSION
 from media import http_client
 from media.base import UnknownServer
@@ -56,9 +60,12 @@ from media.linked_bridge import LinkedServerFailed
 from media.login_errors import REASON_FORBIDDEN, REASON_REJECTED, classify_login_error
 from media.subsonic import SubsonicClient
 from routes import device_link_schema as schema
+from routes import lyrics_offsets as offset_routes
+from routes import lyrics_sheets as sheet_routes
 from routes import player_desktop, player_server
 from routes.coverart import cover_image
 from routes.lyrics_offsets import OffsetsPatch
+from routes.lyrics_sheets import SheetsPatch, SongIdQuery
 from routes.milkdrop_presets import PRESET_ID_PATTERN, PresetRow
 from routes.now_playing import NowPlayingReport, accept
 from routes.play_history import (
@@ -111,6 +118,7 @@ _MAX_LISTENS_BODY = 4 * 1024 * 1024
 _MAX_SETTINGS_BODY = 64 * 1024
 _MAX_MILESTONES_BODY = 1024
 _MAX_OFFSETS_BODY = 256 * 1024
+_MAX_SHEETS_BODY = 256 * 1024
 # A batch of core/server_link.py's _PRESET_BATCH_SIZE presets at their
 # largest, as far as the Docker image's nginx lets through anyway.
 _MAX_PRESETS_BODY = 4 * 1024 * 1024
@@ -165,12 +173,23 @@ async def _require_key(
             detail="Too many attempts - try again later",
             headers={"Retry-After": str(int(_KEY_FAILURES_PER_IP[1]))},
         )
+    # One dead key an app keeps retrying is one failure, and not looked up
+    # again: counting every try shut out all other apps behind the address.
+    presented = hashlib.sha256((x_beacon_device_key or "").encode()).hexdigest()
+    dead_key = f"dead-key:{ip}:{presented}"
     owner = None
-    if x_beacon_device_key:
+    if x_beacon_device_key and not limiter.exceeded(dead_key, 1, _KEY_FAILURES_PER_IP[1]):
         owner = await asyncio.to_thread(device_keys.resolve, x_beacon_device_key)
     if owner is None:
-        limiter.hit(failures, *_KEY_FAILURES_PER_IP)
+        if limiter.hit(dead_key, 1, _KEY_FAILURES_PER_IP[1]):
+            limiter.hit(failures, *_KEY_FAILURES_PER_IP)
         limiter.prune(_KEY_FAILURES_PER_IP[1])
+        raise HTTPException(status_code=401, detail=INVALID_KEY_DETAIL)
+    # A key goes with the server its account is on. Not counted: it is no
+    # guess, and would shut out the other keys behind the same address.
+    if not await asyncio.to_thread(
+        allowed_servers.is_allowed, owner.account.server_type, owner.account.server_url
+    ):
         raise HTTPException(status_code=401, detail=INVALID_KEY_DETAIL)
     return owner
 
@@ -620,12 +639,17 @@ async def get_now_playing_lyrics(owner: KeyOwner = _reading(device_keys.LYRICS))
     song = now_playing.current(owner.account).get("song")
     if song is None:
         raise HTTPException(status_code=404, detail="No song is playing")
+    sheet = await asyncio.to_thread(lyrics_sheets.sheet_of, owner.account, song["id"])
     try:
-        found = await auto_for_party(song)
+        sources = await asyncio.to_thread(lookups_allowed.lyric_sources, owner.settings_identity)
+        found = await lyrics_for_apps(sheet, song, sources)
     except Exception as e:
         logger.warning(f"[device-link] Lyrics lookup failed: {e}")
         found = None
-    offset = await asyncio.to_thread(lyrics_offsets.offset_of, owner.account, song["id"])
+    shown = found.get("sheet") if found else None
+    offset = await asyncio.to_thread(
+        lyrics_offsets.offset_for, owner.account, song["id"], shown, sheet
+    )
     return {
         "song_id": song["id"],
         "synced": bool(found and found["synced"]),
@@ -1196,13 +1220,25 @@ def get_linked_servers(owner: KeyOwner = _syncing) -> dict:
 
 @router.get("/lyrics-offsets")
 def get_lyrics_offsets(owner: KeyOwner = _syncing) -> dict:
-    return {"offsets": lyrics_offsets.load(owner.account)}
+    return offset_routes.answer(owner.account)
 
 
 @router.patch("/lyrics-offsets")
 async def patch_lyrics_offsets(request: Request, owner: KeyOwner = _syncing) -> dict:
     patch = await _parsed(request, OffsetsPatch, _MAX_OFFSETS_BODY)
-    await asyncio.to_thread(lyrics_offsets.save, owner.account, patch.offsets)
+    await asyncio.to_thread(lyrics_offsets.save, owner.account, patch.offsets, patch.made_for())
+    return {"status": "ok"}
+
+
+@router.get("/lyrics-sheets")
+def get_lyrics_sheet(song_id: SongIdQuery, owner: KeyOwner = _syncing) -> dict:
+    return sheet_routes.answer(owner.account, song_id)
+
+
+@router.patch("/lyrics-sheets")
+async def patch_lyrics_sheets(request: Request, owner: KeyOwner = _syncing) -> dict:
+    patch = await _parsed(request, SheetsPatch, _MAX_SHEETS_BODY)
+    await asyncio.to_thread(lyrics_sheets.save, owner.account, patch.rows())
     return {"status": "ok"}
 
 

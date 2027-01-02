@@ -22,6 +22,7 @@ import (
 	"github.com/mihaitom/beacon/library/internal/audiomuse"
 	"github.com/mihaitom/beacon/library/internal/loginlimit"
 	"github.com/mihaitom/beacon/library/internal/loudness"
+	"github.com/mihaitom/beacon/library/internal/onlinelyrics"
 	"github.com/mihaitom/beacon/library/internal/scanner"
 	"github.com/mihaitom/beacon/library/internal/similar"
 	"github.com/mihaitom/beacon/library/internal/store"
@@ -34,6 +35,7 @@ type Server struct {
 	covers  *artwork.Service
 	similar *similar.Service
 	sonic   *audiomuse.Service
+	lyrics  *onlinelyrics.Client
 	version string
 	log     *slog.Logger
 	plays   *nowPlaying
@@ -375,6 +377,8 @@ func (s *Server) limitedLogin(ctx context.Context, r *request, bucket string) er
 	return err
 }
 
+// connect tells this from a wrong password by the text
+// (connect/media/login_errors.py), in released versions too.
 const tooManyLogins = "too many wrong passwords - try again in a few minutes"
 
 // loginFailed logs in one fixed form, address included, for CrowdSec or

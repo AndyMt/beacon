@@ -765,6 +765,36 @@ def test_playlists_query_503_when_no_renderer_connected(client):
     assert resp.status_code == 503
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/home/rediscover",
+        "/home/sonic",
+        "/home/sounds-like-you",
+        "/song-info?song=s1",
+        "/song-artists?song=s1",
+    ],
+)
+def test_the_song_and_home_queries_need_the_password_and_the_app(client, path):
+    client.post("/remote/enable")
+    assert client.get(f"/remote{path}").status_code == 401
+    resp = client.get(f"/remote{path}", headers={"X-Remote-Password": remote.password})
+    assert resp.status_code == 503
+
+
+def test_playlist_choices_query_503_when_no_renderer_connected(client):
+    client.post("/remote/enable")
+    resp = client.get(
+        "/remote/playlist-choices?song=s1", headers={"X-Remote-Password": remote.password}
+    )
+    assert resp.status_code == 503
+
+
+def test_playlist_choices_require_the_password(client):
+    client.post("/remote/enable")
+    assert client.get("/remote/playlist-choices?song=s1").status_code == 401
+
+
 def test_playlist_by_id_query_503_when_no_renderer_connected(client):
     client.post("/remote/enable")
     resp = client.get("/remote/playlists/abc123", headers={"X-Remote-Password": remote.password})
@@ -798,7 +828,7 @@ async def test_agent_events_opens_with_retry_and_flips_renderer_connected():
     from routes.remote import agent_events
 
     remote.renderer_connected = False
-    resp = await agent_events()
+    resp = await agent_events(still_in=lambda: True)
     gen = resp.body_iterator
     try:
         first = await gen.__anext__()
@@ -866,13 +896,13 @@ async def test_agent_events_overlapping_reconnect_does_not_clobber_the_new_conne
     from routes.remote import agent_events
 
     remote.renderer_connected = False
-    old_resp = await agent_events()
+    old_resp = await agent_events(still_in=lambda: True)
     old_gen = old_resp.body_iterator
     await old_gen.__anext__()  # retry — old connection is now "live"
     assert remote.renderer_connected is True
 
     # A new connection lands before the old one has been torn down.
-    new_resp = await agent_events()
+    new_resp = await agent_events(still_in=lambda: True)
     new_gen = new_resp.body_iterator
     try:
         await new_gen.__anext__()  # retry
@@ -900,9 +930,9 @@ async def test_agent_events_the_newer_connection_closing_first_leaves_the_older_
     from routes.remote import agent_events
 
     remote.renderer_connected = False
-    old_gen = (await agent_events()).body_iterator
+    old_gen = (await agent_events(still_in=lambda: True)).body_iterator
     await old_gen.__anext__()
-    new_gen = (await agent_events()).body_iterator
+    new_gen = (await agent_events(still_in=lambda: True)).body_iterator
     try:
         await new_gen.__anext__()
         await new_gen.aclose()
@@ -915,7 +945,7 @@ async def test_agent_events_the_newer_connection_closing_first_leaves_the_older_
 async def test_agent_events_forwards_a_broadcast_command():
     from routes.remote import agent_events
 
-    resp = await agent_events()
+    resp = await agent_events(still_in=lambda: True)
     gen = resp.body_iterator
     try:
         await gen.__anext__()  # retry
@@ -931,7 +961,7 @@ async def test_agent_events_forwards_a_broadcast_command():
 async def test_agent_events_heartbeats_on_timeout():
     from routes.remote import agent_events
 
-    resp = await agent_events()
+    resp = await agent_events(still_in=lambda: True)
     gen = resp.body_iterator
     try:
         await gen.__anext__()  # retry
@@ -946,7 +976,7 @@ async def test_agent_events_heartbeats_on_timeout():
 async def test_agent_events_unsubscribes_on_close():
     from routes.remote import agent_events
 
-    resp = await agent_events()
+    resp = await agent_events(still_in=lambda: True)
     gen = resp.body_iterator
     await gen.__anext__()
     assert len(remote.command_bus._queues) == 1
@@ -1035,8 +1065,9 @@ def test_cover_art_requires_remote_password(client):
 
 def test_cover_art_404_when_no_media_server_configured(client, default_session):
     client.post("/remote/enable")
+    client.post("/remote/state", json={"snapshot": {}})
     resp = client.get(
-        f"/remote/cover-art?id=abc123&session={default_session.session_id}",
+        "/remote/cover-art?id=abc123",
         headers={"X-Remote-Password": remote.password},
     )
     assert resp.status_code == 404
@@ -1066,8 +1097,9 @@ def test_cover_art_serves_the_image_without_leaking_server_credentials(
     monkeypatch.setattr(coverart_module, "_get_subsonic_client", lambda: fake_client)
     coverart_module._reset_cache()
     client.post("/remote/enable")
+    client.post("/remote/state", json={"snapshot": {}})
     resp = client.get(
-        f"/remote/cover-art?id=abc123&session={default_session.session_id}",
+        "/remote/cover-art?id=abc123",
         headers={"X-Remote-Password": remote.password},
         follow_redirects=False,
     )
@@ -1093,7 +1125,7 @@ def test_waveform_requires_remote_password(client):
     assert resp.status_code == 401
 
 
-def test_waveform_returns_peaks_for_the_named_session(client, default_session, monkeypatch):
+def test_waveform_returns_peaks_for_the_windows_session(client, default_session, monkeypatch):
     default_session.media = SubsonicClient(
         "http://navidrome.example:4533", user="alice", password="secret"
     )
@@ -1106,8 +1138,9 @@ def test_waveform_returns_peaks_for_the_named_session(client, default_session, m
 
     monkeypatch.setattr("core.waveform.get_waveform", fake_get_waveform)
     client.post("/remote/enable")
+    client.post("/remote/state", json={"snapshot": {}})
     resp = client.get(
-        f"/remote/waveform?id=abc123&session={default_session.session_id}",
+        "/remote/waveform?id=abc123",
         headers={"X-Remote-Password": remote.password},
     )
 

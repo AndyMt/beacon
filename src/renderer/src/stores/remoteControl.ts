@@ -1,6 +1,14 @@
 import { useAppearanceStore } from '@/stores/appearance'
 import { remotePalette } from '@/plugins/theme'
 import { defineStore } from 'pinia'
+import { watch } from 'vue'
+import { useAudioMuseStore } from './audiomuse'
+import {
+  canSaveServerQueue,
+  queueHasSongsFromElsewhere,
+  serverQueueLoadState,
+} from '@/services/playback/serverQueueSync'
+import { homeMixPlaying } from '@/services/library/sonicHome'
 import {
   enableRemoteControl,
   disableRemoteControl,
@@ -17,7 +25,9 @@ import {
   toRemoteSong,
   remoteRadioFaviconUrl,
 } from '@/services/remoteControl/commands'
+import { MIX_IN_KINDS } from './transitions'
 import { usePlaybackStore } from './playback'
+import { PLAYBACK_WATCH_DEPTH } from './playback/state'
 import { getLocalMix } from '@/services/playback/localMix'
 import { useRadioMetadataStore } from './radioMetadata'
 import { useConnectStore } from './connect'
@@ -29,6 +39,7 @@ import { knownDeviceVolume, recordDeviceVolume, volumeScope } from '@/services/v
 import type { ConnectDeviceRef } from '@/services/connect/types'
 import { useAuthStore } from './auth'
 import { useAutoplayStore } from './autoplay'
+import { useLyricsStore } from './lyrics'
 import { tabId as partyTabId, usePartyStore } from './party'
 import { castTargetLabel, sourceLine } from '@/services/connect/streamInfoLabels'
 
@@ -230,7 +241,7 @@ export const useRemoteControlStore = defineStore('remoteControl', {
     startAgent(): void {
       if (agentSource) return
       const auth = useAuthStore()
-      agentSource = new RemoteAgentEventSource(auth.apiUrl, auth.connectToken)
+      agentSource = new RemoteAgentEventSource(auth.apiUrl, auth.connectToken, auth.sessionId)
       agentSource.onCommand = (message) => {
         // POST /remote/command (routes/remote.py) now blocks the phone's
         // request on this ack instead of returning as soon as it's
@@ -292,6 +303,25 @@ export const useRemoteControlStore = defineStore('remoteControl', {
           // The heart on the phone's Now Playing and in its song actions.
           favorites_supported: useAuthStore().capabilities.favorites,
           current_song: playback.currentSong ? toRemoteSong(playback.currentSong) : null,
+          // A song picked by hand that fades in over current_song: the
+          // countdown of FadeCountdown.vue and FadeStatus.vue.
+          fading_in:
+            playback.fadingOut?.startsIn != null
+              ? {
+                  title: playback.queuedSong?.title ?? '',
+                  starts_in: playback.fadingOut.startsIn,
+                }
+              : null,
+          // The two ways to mix a song in by hand, null while there is
+          // nothing to mix into: how long each takes, and whether a song from
+          // the library can be now - see mixInReady() for the queue's own.
+          mix_in: playback.mixInAvailable
+            ? MIX_IN_KINDS.map((kind) => ({
+                kind,
+                wait: playback.mixInWait(kind),
+                ready: playback.mixInReady(kind),
+              }))
+            : null,
           radio: playback.radioStation
             ? {
                 name: playback.radioStation.name,
@@ -317,14 +347,36 @@ export const useRemoteControlStore = defineStore('remoteControl', {
               }
             : null,
           queue: playback.queue.map(toRemoteSong),
-          queue_index: playback.currentIndex,
+          queue_index: playback.heardIndex,
+          // Where the queue stands: on the picked song while it waits to fade in.
+          queue_position: playback.currentIndex,
+          // The song the mix has settled on as the next one, -1 without:
+          // it can be neither moved nor removed.
+          queue_locked_index: playback.lockedNextIndex,
+          // All of them: a very short next song leaves two.
+          queue_locked_indexes: playback.lockedIndexes,
+          // The queue's save and load buttons, null where the media server
+          // keeps no queue.
+          server_queue: useAuthStore().capabilities.serverQueue
+            ? {
+                can_save: canSaveServerQueue(),
+                songs_elsewhere: queueHasSongsFromElsewhere(),
+                load: serverQueueLoadState(),
+              }
+            : null,
+          // Discovery Radio, "Path to this song" and Home's mixes.
+          audiomuse: useAudioMuseStore().available,
+          // The mix tile on Home that what plays was started from.
+          home_mix: homeMixPlaying(),
           // Queue position -> who wished for it; connect turns this into
           // what party guests see (core/party.py).
           party_requests: usePartyStore().snapshotRequests(),
           // What party guests see behind and beside the song (core/party.py).
           party_backdrop: usePartyStore().backdropSource(),
           party_backdrops: usePartyStore().backdropSources(),
-          party_lyrics_key: usePartyStore().lyricsKey(),
+          party_lyrics_key: usePartyStore().sharedLyricsKey(),
+          // Tells the phone to ask for the lyrics again.
+          lyrics_key: usePartyStore().lyricsKey(),
           // The ReplayGain this window plays the song with, so guests
           // listening along hear it at the same level.
           party_gain: playback.replayGainMultiplier,
@@ -368,13 +420,6 @@ export const useRemoteControlStore = defineStore('remoteControl', {
           // time; see services/connect/streamInfoLabels.ts. Only while
           // casting: the rest of that panel describes this device's own
           // playback, which is not what the phone's sheet is about.
-          // Which connect session the phone should ask for anything
-          // derived from the media server - currently the waveform peaks
-          // its Now Playing screen draws. Not a secret, just an identifier
-          // (the same one remoteCoverArtUrl() puts in the artwork URL);
-          // the phone authenticates with its own password header, so this
-          // is the one thing it cannot work out for itself.
-          session_id: useAuthStore().sessionId,
           // The colours of the theme picked here, so the phone looks like
           // this window (see plugins/theme.ts's remotePalette()).
           theme: remotePalette(useAppearanceStore().$state),
@@ -404,7 +449,15 @@ export const useRemoteControlStore = defineStore('remoteControl', {
       // something else happened to also mutate playback (see playback.ts's
       // connect.$subscribe handler, which *does* cascade indirectly for the
       // connect case, but relying on that would be fragile).
-      const unsubFromPlayback = playback.$subscribe(schedulePush, { detached: true })
+      const unsubFromPlayback = playback.$subscribe(schedulePush, {
+        detached: true,
+        deep: PLAYBACK_WATCH_DEPTH,
+      })
+      // A heart set in a pause, on a song of the queue or of a preview.
+      const unwatchSongs = watch(
+        [() => playback.queueJson, () => playback.currentSong?.starred],
+        schedulePush,
+      )
       const unsubFromConnect = connect.$subscribe(schedulePush, { detached: true })
       const unsubFromAutoplay = autoplay.$subscribe(schedulePush, { detached: true })
       const unsubFromParty = usePartyStore().$subscribe(schedulePush, { detached: true })
@@ -416,8 +469,17 @@ export const useRemoteControlStore = defineStore('remoteControl', {
       const unsubFromRadioMeta = useRadioMetadataStore().$subscribe(schedulePush, {
         detached: true,
       })
+      // Another match or a corrected timing, in a pause as well.
+      const unsubFromLyrics = useLyricsStore().$subscribe(schedulePush, { detached: true })
+      const unsubFromAudioMuse = useAudioMuseStore().$subscribe(schedulePush, { detached: true })
+      // What the server holds is known outside any store.
+      const unwatchServerQueue = watch(serverQueueLoadState, schedulePush)
       unsubscribePlayback = () => {
         unsubFromPlayback()
+        unsubFromAudioMuse()
+        unsubFromLyrics()
+        unwatchServerQueue()
+        unwatchSongs()
         unsubFromConnect()
         unsubFromAutoplay()
         unsubFromParty()

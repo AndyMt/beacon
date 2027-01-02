@@ -18,6 +18,7 @@
     <div
       v-if="hasPlayable"
       class="now-playing__toolbar"
+      data-over-picture
       :class="{
         'now-playing__toolbar--docked': docked,
         'now-playing__toolbar--inline': inline,
@@ -30,15 +31,19 @@
        - equivalent), standing in for PlayerBar.vue's own copy the rest of the
        - time — but the lyrics, and a station's title log in their place, now
        - only ever appear on this screen, so the switch for them belongs on it
-       - rather than in the chrome of every other page. -->
+       - rather than in the chrome of every other page.
+       -
+       - While Milkdrop is on it has a step more: it can draw the lyrics into
+       - its picture instead of the panel beside it. -->
       <v-btn
         v-if="hasPlayable"
-        :icon="isRadio ? 'mdi-history' : 'mdi-script-text-outline'"
-        :color="source.ui.lyricsOpen ? 'primary' : undefined"
+        :icon="lyricsIcon"
+        :class="{ 'now-playing__toolbar-hinted': source.ui.lyricsHinted }"
+        :color="source.ui.lyricsOpen || lyricsInPicture ? 'primary' : undefined"
         variant="text"
         density="comfortable"
-        :title="isRadio ? $t('radio.titleLog') : $t('lyrics.title')"
-        @click="source.setLyricsOpen(!source.ui.lyricsOpen)"
+        :title="lyricsTitle"
+        @click="source.switchLyrics()"
       />
       <!-- PlayerBar.vue's own Autoplay button (next to Queue) is outside
        - .now-playing entirely, so it's unreachable in fullscreen, making this
@@ -210,6 +215,18 @@ export default {
     }
   },
   computed: {
+    lyricsInPicture(): boolean {
+      return this.source.ui.lyricsPlace === 'picture'
+    },
+    lyricsIcon(): string {
+      if (this.isRadio) return 'mdi-history'
+      return this.lyricsInPicture ? 'mdi-script-text-play-outline' : 'mdi-script-text-outline'
+    },
+    lyricsTitle(): string {
+      if (this.isRadio) return this.$t('radio.titleLog')
+      const place = this.source.ui.lyricsPlace
+      return place ? this.$t(`nowPlaying.lyricsPlace.${place}`) : this.$t('lyrics.title')
+    },
     hasPlayable(): boolean {
       return this.source.song != null || this.source.radio != null
     },
@@ -242,6 +259,18 @@ export default {
 </script>
 
 <style scoped>
+/* Runs once for the hint; the class staying on after it shows nothing. */
+.now-playing__toolbar-hinted {
+  animation: toolbar-hint 1.2s ease-in-out 3;
+}
+
+@keyframes toolbar-hint {
+  50% {
+    color: rgb(var(--v-theme-primary));
+    box-shadow: 0 0 14px 3px rgba(var(--v-theme-primary), 0.7);
+  }
+}
+
 .now-playing__toolbar {
   position: absolute;
   top: 24px;

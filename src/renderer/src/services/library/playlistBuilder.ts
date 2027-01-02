@@ -2,6 +2,7 @@
 // (components/library/PlaylistBuilderDialog.vue): what each source and
 // query asks which service, which form is complete enough to send, and what
 // the result is called before anyone renames it.
+import { APPLE_CHART_LIMIT, getAppleChart } from '@/services/connect/appleMusic'
 import {
   sonicMix,
   sonicMood,
@@ -9,6 +10,7 @@ import {
   sonicSearch,
   sonicTheme,
 } from '@/services/connect/audiomuse'
+import { ConnectApiError } from '@/services/connect/http'
 import {
   getDeezerTracks,
   type DeezerGenre,
@@ -19,19 +21,32 @@ import {
   getListenbrainzTracks,
   type ListenbrainzOp,
   type ListenbrainzPeriod,
+  type ListenbrainzPlaylist,
 } from '@/services/connect/listenbrainz'
 import { resolveTracks, type NamedTrack, type ResolvedTrack } from '@/services/library/trackMatcher'
 import { pickSoundsLikeYouSeeds } from '@/services/library/soundsLikeYou'
+import { countryName } from '@/services/library/releaseCountries'
 import type { Translate } from '@/services/library/statsFormat'
 import type { Song } from '@/types/library'
 
-/** Which service the builder reads from. Deezer and ListenBrainz answer in
+/** What to tell the user about a failure: the backend's own reason where it is
+ * one they can act on (an unknown ListenBrainz name), otherwise `fallback`,
+ * which is in their language. A service that is down has no such reason. */
+export function serviceMessage(error: unknown, fallback: string): string {
+  if (!(error instanceof ConnectApiError) || error.status >= 500) return fallback
+  const detail = (error.body as { detail?: unknown } | null)?.detail
+  return typeof detail === 'string' && detail ? detail : fallback
+}
+
+/** Which service the builder reads from. All but AudioMuse answer in
  * names that still have to be matched against the library;
  * AudioMuse answers in library songs, so it skips the matching. */
-export type BuilderSource = 'deezer' | 'listenbrainz' | 'audiomuse'
+export type BuilderSource = 'deezer' | 'listenbrainz' | 'appleMusic' | 'audiomuse'
 export type AudioMuseOp =
   'mood' | 'theme' | 'describe' | 'similar' | 'discovery' | 'path' | 'soundsLikeYou'
-export type BuilderOp = ListenbrainzOp | DeezerOp | AudioMuseOp
+/** 'mine' is a ListenBrainz playlist too, picked from a user's instead of
+ * searched for. */
+export type BuilderOp = ListenbrainzOp | DeezerOp | AudioMuseOp | 'mine'
 
 // The same draw as Home's "Sounds like you": a blend of all the most
 // played songs averages out into the library's middle.
@@ -41,6 +56,7 @@ const SOUNDS_LIKE_YOU_SEEDS = 5
 export const PROVIDER_NAMES: Record<BuilderSource, string> = {
   deezer: 'Deezer',
   listenbrainz: 'ListenBrainz',
+  appleMusic: 'Apple Music',
   audiomuse: 'AudioMuse',
 }
 
@@ -124,6 +140,7 @@ const OPS: Record<BuilderSource, KeyedOption<BuilderOp>[]> = {
     { value: 'path', key: 'builder.sourcePath' },
     { value: 'soundsLikeYou', key: 'builder.sourceSoundsLikeYou' },
   ],
+  appleMusic: [{ value: 'charts', key: 'appleMusic.sourceCharts' }],
   deezer: [
     { value: 'charts', key: 'deezer.sourceCharts' },
     { value: 'artist', key: 'deezer.sourceArtist' },
@@ -137,12 +154,25 @@ const OPS: Record<BuilderSource, KeyedOption<BuilderOp>[]> = {
     { value: 'radio', key: 'listenbrainz.sourceRadio' },
     { value: 'mytop', key: 'listenbrainz.sourceMyTop' },
     { value: 'recommended', key: 'listenbrainz.sourceRecommended' },
+    { value: 'mine', key: 'listenbrainz.sourceMine' },
+    { value: 'playlist', key: 'listenbrainz.sourcePlaylist' },
   ],
 }
 
 /** What a service can build from, first one being the default. */
 export function opsFor(source: BuilderSource): KeyedOption<BuilderOp>[] {
   return OPS[source]
+}
+
+/** Whether the op is a playlist, which is matched whole: it has no track
+ * count to pick. */
+export function isPlaylistOp(op: BuilderOp): boolean {
+  return op === 'playlist' || op === 'mine'
+}
+
+/** The most songs a service can be asked for. */
+export function maxLimit(source: BuilderSource): number {
+  return source === 'appleMusic' ? APPLE_CHART_LIMIT : 200
 }
 
 /** The listening-history ranges ListenBrainz accepts. */
@@ -165,6 +195,10 @@ export interface BuilderQuery {
   /** Deezer's chart genre; 0 is the overall chart. */
   deezerGenre: number
   deezerPlaylist: DeezerPlaylist | null
+  /** The one picked for the current op. */
+  listenbrainzPlaylist: ListenbrainzPlaylist | null
+  /** The country of Apple Music's chart. */
+  chartCountry: string
   tag: string
   artist: string
   username: string
@@ -191,6 +225,8 @@ export function canSearch(query: BuilderQuery, playedSongs: number): boolean {
     }
     if (op === 'soundsLikeYou') return playedSongs > 0
   }
+  if (query.source === 'appleMusic') return !!query.chartCountry
+  if (query.source === 'listenbrainz' && isPlaylistOp(op)) return !!query.listenbrainzPlaylist
   if (op === 'genre') return !!query.tag.trim()
   if (op === 'artist' || op === 'radio') return !!query.artist.trim()
   if (op === 'playlist') return !!query.deezerPlaylist
@@ -235,7 +271,7 @@ async function fetchSonicSongs(query: BuilderQuery, pool: Song[]): Promise<Song[
   }
 }
 
-/** The tracks Deezer or ListenBrainz name for the query, not yet matched
+/** The tracks a service names for the query, not yet matched
  * against anything. */
 export function fetchServiceTracks(query: BuilderQuery): Promise<NamedTrack[]> {
   const artist = query.artist.trim()
@@ -248,13 +284,15 @@ export function fetchServiceTracks(query: BuilderQuery): Promise<NamedTrack[]> {
       playlist: query.deezerPlaylist?.id,
     })
   }
+  if (query.source === 'appleMusic') return getAppleChart(query.chartCountry, query.limit)
   return getListenbrainzTracks({
-    op: query.op as ListenbrainzOp,
+    op: isPlaylistOp(query.op) ? 'playlist' : (query.op as ListenbrainzOp),
     limit: query.limit,
     tag: query.tag.trim(),
     artist,
     username: query.username.trim(),
     period: query.lbPeriod,
+    playlist: isPlaylistOp(query.op) ? query.listenbrainzPlaylist?.id : undefined,
   })
 }
 
@@ -318,15 +356,19 @@ function sonicName(query: BuilderQuery, t: Translate): string {
 /** The name a playlist gets before anyone edits it - descriptive enough
  * that three imports don't sit in the list as "Deezer", "Deezer (1)" and
  * "Deezer (2)". `deezerGenres` is the genre list as loaded, for the name
- * of the picked one. */
+ * of the picked one, `locale` the language a country is named in. */
 export function defaultName(
   query: BuilderQuery,
   t: Translate,
   deezerGenres: DeezerGenre[],
+  locale: string,
 ): string {
   const { op } = query
   const artist = query.artist.trim()
   if (query.source === 'audiomuse') return sonicName(query, t)
+  if (query.source === 'appleMusic') {
+    return t('appleMusic.nameCharts', { country: countryName(query.chartCountry, locale, t) })
+  }
   if (query.source === 'deezer') {
     if (op === 'artist') return t('deezer.nameArtist', { artist })
     if (op === 'radio') return t('deezer.nameRadio', { artist })
@@ -336,6 +378,7 @@ export function defaultName(
       ? t('deezer.nameGenreCharts', { genre: genre.name })
       : t('deezer.nameCharts')
   }
+  if (isPlaylistOp(op)) return query.listenbrainzPlaylist?.title ?? ''
   if (op === 'genre') return t('listenbrainz.nameGenre', { tag: query.tag.trim() })
   if (op === 'artist') return t('listenbrainz.nameArtist', { artist })
   if (op === 'radio') return t('listenbrainz.nameRadio', { artist })

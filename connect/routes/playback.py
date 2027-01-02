@@ -11,7 +11,17 @@ from typing import Any, Literal, NamedTuple
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
-from core import cast_permissions, equalizer, guest, loudness, mix_cast, replay_gain, server_away
+from core import (
+    cast_permissions,
+    equalizer,
+    guest,
+    loudness,
+    mix_cast,
+    party_queue,
+    replay_gain,
+    server_away,
+    song_ahead,
+)
 from core.auth import require_token
 from core.cast_position import start_position_sync
 from core.claims import claims
@@ -24,6 +34,7 @@ from core.radio_position import RadioPositionTracker
 from core.radio_relay import relay_format_for_target
 from core.replay_gain import ReplayGainMode
 from core.session import (
+    RadioStartSupersededError,
     SessionState,
     build_status_dict,
     check_claims,
@@ -80,12 +91,18 @@ def _is_duplicate_dispatch(st: AppState, key: str) -> bool:
     """True if `key` matches the last dispatch and it happened within
     DUPLICATE_DISPATCH_COOLDOWN — and leaves state untouched. Otherwise
     records `key` as the new last dispatch and returns False."""
-    now = time.time()
-    if key == st.last_dispatch_key and now - st.last_dispatch_at < DUPLICATE_DISPATCH_COOLDOWN:
+    if _dispatched_just_now(st, key):
         return True
     st.last_dispatch_key = key
-    st.last_dispatch_at = now
+    st.last_dispatch_at = time.time()
     return False
+
+
+def _dispatched_just_now(st: AppState, key: str) -> bool:
+    return (
+        key == st.last_dispatch_key
+        and time.time() - st.last_dispatch_at < DUPLICATE_DISPATCH_COOLDOWN
+    )
 
 
 # update_queue()'s own dedup window — wide enough to cover a real
@@ -184,7 +201,7 @@ async def retry_radio_via_proxy(session: SessionState, target) -> bool:
     if not st.radio_info or st.radio_info.get("proxied"):
         return False
 
-    url = radio_stream_url(session.session_id)
+    url = radio_stream_url(session.stream_key)
     logger.info(f"[play-url] {target} refused the station — retrying via {url}")
     try:
         await target.play(url, st.radio_info["title"], content_type=FALLBACK_FORMAT.content_type)
@@ -451,7 +468,9 @@ async def _find_track(
         # socket included — for the length of the request. Measured at
         # 4.75s on beacon-dev 2026-08-22 during a media-server DNS
         # hiccup.
-        track = await asyncio.to_thread(session.media.get_track, track_id)
+        track = song_ahead.held_track(session, track_id) or await asyncio.to_thread(
+            session.media.get_track, track_id
+        )
     except Exception as e:
         logger.warning(f"[play] Track {track_id} not found: {e}")
         found = None
@@ -481,15 +500,12 @@ async def _output_format_for(
 ) -> OutputFormat:
     """Resolved once here and cached on session.state — /stream reads it
     for its own Content-Type header instead of probing again (see
-    core/streamer.py's resolve_output_format()). to_thread: get_stream_url()
-    is instant for Subsonic/Jellyfin but Plex's needs a real network
-    lookup first (see media/plex.py's docstring); resolve_output_format()
-    itself shells out to ffmpeg, also blocking."""
+    core/streamer.py's resolve_output_format())."""
     if target is not None:
         # Before anything is resolved for it: a DLNA renderer's codecs
         # are its own answer, asked here (delivery/dlna.py).
         await target.prepare()
-    track_url = await asyncio.to_thread(session.media.get_stream_url, track.id)
+    track_url = await song_ahead.source_url(session, track.id)
     max_rate, max_depth, max_channels = audio_capability_limits(target)
     _remember_sound_settings(session.state, req)
     formats = session.state.device_formats
@@ -565,6 +581,13 @@ async def _load_for_play(
     st.track_ended = False
     st.song_starts += 1
     st.active_delivery = target
+    _take_queue(session, req, queue_index)
+    return mix
+
+
+def _take_queue(session: SessionState, req: PlayRequest, queue_index: int) -> None:
+    st = session.state
+    wishes = party_queue.waiting_wishes(session)
     # The whole queue (history included), not just this one track — see
     # AppState.queue's comment. A caller that only ever sends a single id
     # (queue_index defaults to 0 either way) still falls straight through
@@ -577,7 +600,50 @@ async def _load_for_play(
     st.repeat_mode = req.repeat_mode
     st.autoplay_enabled = req.autoplay_enabled
     st.autoplay_batch_size = req.autoplay_batch_size
-    return mix
+    party_queue.carry_over(session, wishes)
+
+
+def _fade_in(
+    session: SessionState, req: PlayRequest, target, track: Track, queue_index: int
+) -> bool:
+    """Has `track` fade in within the mix already playing on `target`, if that
+    is wanted and possible (core/mix_cast.py's fade_to()). False leaves the
+    session as it was, for an ordinary dispatch."""
+    st = session.state
+    if req.paused or req.transitions is None or req.transitions.skip_seconds is None:
+        return False
+    if req.start_position > 0 or not mix_cast.can_fade(session, target):
+        return False
+    if (
+        req.device_formats is not None
+        and sanitize_device_formats(req.device_formats) != st.device_formats
+    ):
+        return False  # may need another encode than the one running
+    # Not the key of an ordinary start: that one, right after, is "start it now".
+    key = f"play:{target}:{track.id}:fade"
+    if st.mix.picked is not None and st.mix.picked.song_id == track.id:
+        # A double click is no wish to cut to it; a later one is.
+        return _dispatched_just_now(st, key)
+    before = {name: getattr(st, name) for name in _PLAY_ROLLBACK_FIELDS}
+    _remember_sound_settings(st, req)
+    if req.song_hints:
+        st.song_hints = {k: v.model_dump() for k, v in req.song_hints.items()}
+    st.transitions = req.transitions
+    _take_queue(session, req, queue_index)
+    item = replace(mix_cast.mix_item(session, track, queue_index, req.gain), gain=req.gain)
+    if not mix_cast.fade_to(session, item):
+        for name, value in before.items():
+            setattr(st, name, value)
+        return False
+    _is_duplicate_dispatch(st, key)
+    return True
+
+
+def _fading(session: SessionState) -> dict[str, Any]:
+    """Whether /play left the picked song to fade in, and in how many
+    seconds - what the status says too, but not before the next tick."""
+    starts_in = build_status_dict(session)["starts_in"]
+    return {"fading": starts_in is not None, "starts_in": starts_in}
 
 
 async def _dispatch_play(
@@ -676,9 +742,20 @@ async def play_tracks(
             f" seq={req.seq}" + (f" (start {start_position:.1f}s)" if start_position > 0.5 else "")
         )
 
+        if target and mix_cast.can_fade(session, target):
+            refusal = await _refusal_to_cast(target, session, req.force)
+            if refusal:
+                return refusal
+            if _fade_in(session, req, target, track, queue_index):
+                await session.event_bus.broadcast(build_status_dict(session))
+                url = stream_url(
+                    session.stream_key, session.state.current_output_format.content_type
+                )
+                return {"status": "playing", "stream_url": url, **_fading(session)}
+
         output_format = await _output_format_for(session, req, target, track)
         # After the format, not before it: the URL ends in its extension.
-        url = stream_url(session.session_id, output_format.content_type)
+        url = stream_url(session.stream_key, output_format.content_type)
 
         if target:
             refusal = await _refusal_to_cast(target, session, req.force)
@@ -752,7 +829,8 @@ async def play_tracks(
         if guest.enabled():
             guest.remember_target(req.targets, req.target_name, req.target_type)
         await session.event_bus.broadcast(build_status_dict(session))
-        return {"status": "playing", "stream_url": url}
+        # A double click leaves the running mix, and a pick in it, alone.
+        return {"status": "playing", "stream_url": url, **_fading(session)}
 
 
 class PlayUrlRequest(BaseModel):
@@ -869,7 +947,7 @@ async def _connect_station(
             # re-dispatch of this same station is told to expect —
             # retry_radio_via_proxy(), a device added mid-station.
             content_type = relay.source_content_type
-            dispatch_url = radio_stream_url(session.session_id)
+            dispatch_url = radio_stream_url(session.stream_key)
             dispatch_content_type = relay.device_content_type
         else:
             # The relay never got as far as a running ffmpeg: the
@@ -960,7 +1038,7 @@ def _start_radio_position_tracker(
     # success the device is at Beacon's own endpoint, while `relayed` and
     # `dispatch_url` still say otherwise - so it is recomputed, not trusted.
     actual_dispatch_url = (
-        radio_stream_url(session.session_id)
+        radio_stream_url(session.stream_key)
         if relayed or st.radio_info.get("proxied")
         else dispatch_url
     )
@@ -1048,14 +1126,20 @@ async def play_url(
         # if nothing ends up playing.
         previous_radio_info = st.radio_info
 
-        (
-            relayed,
-            dispatch_url,
-            content_type,
-            dispatch_content_type,
-            refusal,
-            relay_format,
-        ) = await _connect_station(session, req, target, url)
+        try:
+            (
+                relayed,
+                dispatch_url,
+                content_type,
+                dispatch_content_type,
+                refusal,
+                relay_format,
+            ) = await _connect_station(session, req, target, url)
+        except RadioStartSupersededError:
+            # Another station was started or stopped while this one connected.
+            st.radio_info = _no_longer_relayed(previous_radio_info)
+            await release_claims(target, session)
+            return {"status": "superseded"}
 
         if refusal is not None:
             # It will answer the device the same way, and re-encoding can't
@@ -1260,6 +1344,8 @@ async def resume_playback(session: SessionState = Depends(require_authenticated_
             return {"paused": False}
         if st.mix is not None:
             return await mix_cast.resume(session)
+        paused_at = st.clock.paused_elapsed
+        relay_before = session.radio_relay
         st.clock.resume()
 
         logger.info(f"[resume] ▶ Seeking to {st.clock.resume_offset:.1f}s")
@@ -1267,7 +1353,11 @@ async def resume_playback(session: SessionState = Depends(require_authenticated_
         if st.active_delivery:
             # Before current_reconnect_args(), which reads what the relay
             # announced.
-            await _restart_radio_relay(session)
+            try:
+                await _restart_radio_relay(session)
+            except RadioStartSupersededError:
+                st.clock.pause(paused_at)
+                raise
             # Force a fresh /stream connection so FFmpeg applies the seek offset
             # (radio reconnects to its own URL instead — see current_reconnect_args).
             # Captured once, not called again below for
@@ -1284,6 +1374,12 @@ async def resume_playback(session: SessionState = Depends(require_authenticated_
                 # so a reconnect failure reads as well as a first dispatch's
                 # does (see delivery/errors.py).
                 logger.exception("[resume] Delivery error")
+                # Nothing is playing, so the clock must not run, and the next
+                # /resume has to try again rather than find itself done.
+                st.clock.pause(paused_at)
+                if session.radio_relay is not relay_before:
+                    await session.stop_radio_relay()
+                await session.event_bus.broadcast(build_status_dict(session))
                 return delivery_error_response(e, st.active_delivery)
 
             # clock.resume() above bumped play_generation, and
@@ -1515,34 +1611,39 @@ async def update_queue(
     doesn't just blindly apply: two clients racing to top up autoplay at
     once."""
     async with session.play_lock:
-        if _is_stale_seq(session, req.seq):
-            logger.info(f"[queue] Ignoring superseded request (seq={req.seq} < {session.play_seq})")
-            return {"status": "superseded"}
-        if req.seq:
-            session.play_seq = req.seq
+        return await apply_queue(req, session)
 
-        st = session.state
-        if st.queue:
-            if req.autoplay_topup and _is_duplicate_queue_topup(st, st.queue, req.song_ids):
-                logger.info("[queue] Ignoring duplicate autoplay top-up (a second client raced it)")
-                return {"status": "duplicate"}
-            queue_index = req.queue_index if 0 <= req.queue_index < len(req.song_ids) else 0
-            st.queue = req.song_ids
-            st.queue_index = queue_index
-            st.original_queue = req.original_queue
-            st.shuffle = req.shuffle
-            st.repeat_mode = req.repeat_mode
-            st.autoplay_enabled = req.autoplay_enabled
-            st.autoplay_batch_size = req.autoplay_batch_size
-            if req.song_hints:
-                st.song_hints.update({k: v.model_dump() for k, v in req.song_hints.items()})
-            if req.replay_gain_mode is not None:
-                st.replay_gain_mode = req.replay_gain_mode
-            if req.replay_gain_preamp is not None:
-                st.replay_gain_preamp = req.replay_gain_preamp
-            mix_cast.queue_changed(session)
-            await session.event_bus.broadcast(build_status_dict(session))
-        return {"status": "ok"}
+
+async def apply_queue(req: QueueRequest, session: SessionState) -> dict:
+    """Must be called holding session.play_lock."""
+    if _is_stale_seq(session, req.seq):
+        logger.info(f"[queue] Ignoring superseded request (seq={req.seq} < {session.play_seq})")
+        return {"status": "superseded"}
+    if req.seq:
+        session.play_seq = req.seq
+
+    st = session.state
+    if st.queue:
+        if req.autoplay_topup and _is_duplicate_queue_topup(st, st.queue, req.song_ids):
+            logger.info("[queue] Ignoring duplicate autoplay top-up (a second client raced it)")
+            return {"status": "duplicate"}
+        queue_index = req.queue_index if 0 <= req.queue_index < len(req.song_ids) else 0
+        st.queue = req.song_ids
+        st.queue_index = queue_index
+        st.original_queue = req.original_queue
+        st.shuffle = req.shuffle
+        st.repeat_mode = req.repeat_mode
+        st.autoplay_enabled = req.autoplay_enabled
+        st.autoplay_batch_size = req.autoplay_batch_size
+        if req.song_hints:
+            st.song_hints.update({k: v.model_dump() for k, v in req.song_hints.items()})
+        if req.replay_gain_mode is not None:
+            st.replay_gain_mode = req.replay_gain_mode
+        if req.replay_gain_preamp is not None:
+            st.replay_gain_preamp = req.replay_gain_preamp
+        mix_cast.queue_changed(session)
+        await session.event_bus.broadcast(build_status_dict(session))
+    return {"status": "ok"}
 
 
 def sanitize_curves(curves: dict[str, list[Any]]) -> dict[str, list[dict[str, float]]]:

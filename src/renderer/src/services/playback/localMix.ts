@@ -16,6 +16,7 @@
 
 import { getAudioEngine } from '@/services/audioEngine'
 import {
+  fadeLocalMix,
   fetchLocalMixTimeline,
   localMixAudioUrl,
   localMixHlsUrl,
@@ -35,7 +36,9 @@ import type { Song } from '@/types/library'
 import {
   heardAt,
   loadedThrough,
+  nextSongAt,
   songFollows,
+  songsAfter,
   type MixHeard,
   type MixTimelineEntry,
 } from './mixTimeline'
@@ -117,6 +120,8 @@ export class LocalMixPlayer {
   private timeline: MixTimelineEntry[] = []
   private end: number | null = null
   private nextCommitted = false
+  private committedSongId: string | null = null
+  private nextDue = 0
   private upcoming: MixTransition[] = []
   private pollTimer: ReturnType<typeof setInterval> | null = null
   private startSeq = 0
@@ -142,7 +147,7 @@ export class LocalMixPlayer {
   /** Starts a new run of the mix and hands it to the element. False when a
    * newer start or a stop took over while connect was answering. */
   async start(options: LocalMixStart): Promise<boolean> {
-    const seq = this.beginStart()
+    const seq = this.beginStart(options.autoplay)
     const state = await this.endStart(
       seq,
       startLocalMix(this.player, {
@@ -154,7 +159,7 @@ export class LocalMixPlayer {
         paused: !options.autoplay,
       }),
     )
-    if (seq !== this.startSeq) return false
+    if (!state) return false
     this.play(state, options.quality, options.autoplay)
     return true
   }
@@ -167,7 +172,7 @@ export class LocalMixPlayer {
     index: number
     quality: LocalStreamQuality
   }): Promise<boolean> {
-    const seq = this.beginStart()
+    const seq = this.beginStart(true)
     const state = await this.endStart(
       seq,
       startLocalPreview(this.player, {
@@ -175,25 +180,38 @@ export class LocalMixPlayer {
         index: options.index,
       }),
     )
-    if (seq !== this.startSeq) return false
+    if (!state) return false
     this.play(state, options.quality, true)
     return true
   }
 
-  private beginStart(): number {
+  private beginStart(autoplay: boolean): number {
+    this.pausedAt = autoplay ? null : Date.now()
     this.startingSeq = ++this.startSeq
     return this.startingSeq
   }
 
-  private async endStart(seq: number, request: Promise<LocalMixState>): Promise<LocalMixState> {
+  /** What connect answered, or null where a newer start or a stop took over,
+   * whose place a failure must not take either. */
+  private async endStart(
+    seq: number,
+    request: Promise<LocalMixState>,
+  ): Promise<LocalMixState | null> {
     try {
-      return await request
+      const state = await request
+      return seq === this.startSeq ? state : null
+    } catch (error) {
+      if (seq !== this.startSeq) return null
+      throw error
     } finally {
       if (this.startingSeq === seq) this.startingSeq = -1
     }
   }
 
-  private play(state: LocalMixState, quality: LocalStreamQuality, autoplay: boolean): void {
+  /** `started` is how connect was asked to start the run; paused or resumed
+   * since, it is told once the run is there. */
+  private play(state: LocalMixState, quality: LocalStreamQuality, started: boolean): void {
+    const autoplay = !this.paused
     this.adopt(state)
     const epoch = state.epoch
     const engine = getAudioEngine()
@@ -211,8 +229,9 @@ export class LocalMixPlayer {
       else engine.loadFrom(urlFor, 0, 1, Number.POSITIVE_INFINITY)
     }
     this.applyEnd()
-    this.pausedAt = autoplay ? null : Date.now()
-    this.startPolling()
+    if (autoplay === started) this.startPolling()
+    else if (autoplay) this.resume()
+    else this.pause()
   }
 
   /** What is heard at stream time `streamTime`. */
@@ -228,9 +247,23 @@ export class LocalMixPlayer {
     return this.active && (this.nextCommitted || songFollows(this.timeline, this.heardTime))
   }
 
+  /** The songs nextLocked holds for, in the order they play - not always the
+   * queue's next one: one whose server is away is passed over, and a very
+   * short one is rendered whole, so the song after it is settled too. */
+  get lockedSongIds(): string[] {
+    if (!this.nextLocked) return []
+    const rendered = songsAfter(this.timeline, this.heardTime)
+    return this.committedSongId === null ? rendered : [...rendered, this.committedSongId]
+  }
+
   /** How the songs around the one last heard blend into the next - see
    * MixTransition. */
   get transitions(): MixTransition[] {
+    const passed = ({ at }: MixTransition) => at != null && at <= this.heardTime
+    // Read on every tick: only a new list where something has changed.
+    if (this.upcoming.some((t) => !!t.passed !== passed(t))) {
+      this.upcoming = this.upcoming.map((t) => ({ ...t, passed: passed(t) }))
+    }
     return this.upcoming
   }
 
@@ -247,6 +280,33 @@ export class LocalMixPlayer {
     return { player: this.player, epoch: this.epoch, stream_time: this.heardTime }
   }
 
+  /** Has songs[0] fade in within the run instead of starting a new one.
+   * False when it cannot. */
+  async fadeTo(
+    songs: LocalMixSong[],
+    repeatMode: RepeatMode,
+    transitions: TransitionsPayload,
+  ): Promise<boolean> {
+    const epoch = this.epoch
+    if (epoch === null || songs.length === 0) return false
+    const state = await fadeLocalMix(this.player, {
+      songs,
+      repeat_mode: repeatMode,
+      transitions,
+      stream_time: this.heardTime,
+    })
+    if (this.epoch !== epoch || state.epoch !== epoch) return false
+    this.adopt(state)
+    return state.fading
+  }
+
+  /** Seconds until the song after the one last heard takes over. Before it
+   * is rendered, connect's estimate. */
+  get nextStartsIn(): number {
+    const at = nextSongAt(this.timeline, this.heardTime) ?? this.nextDue
+    return Math.max(0, at - this.heardTime)
+  }
+
   syncQueue(songs: LocalMixSong[], repeatMode: RepeatMode): void {
     if (!this.active || songs.length === 0) return
     void updateLocalMixQueue(this.player, songs, repeatMode).catch((error) =>
@@ -255,17 +315,25 @@ export class LocalMixPlayer {
   }
 
   pause(): void {
-    if (!this.active) return
+    if (!this.active && !this.starting) return
     this.pausedAt = Date.now()
     this.stopPolling()
+    // The new run is told once it is there - see play().
+    if (this.starting) return
     void pauseLocalMix(this.player).catch(() => {})
   }
 
   resume(): void {
-    if (!this.active) return
+    if (!this.active && !this.starting) return
     this.pausedAt = null
-    this.startPolling()
+    if (this.active) this.startPolling()
+    if (this.starting) return
     void resumeLocalMix(this.player).catch(() => {})
+  }
+
+  /** Whether the mix is paused, or will be once it has started. */
+  get paused(): boolean {
+    return this.pausedAt !== null
   }
 
   /** How long the mix has been paused, in ms; 0 while it plays. */
@@ -283,6 +351,7 @@ export class LocalMixPlayer {
     this.timeline = []
     this.end = null
     this.nextCommitted = false
+    this.committedSongId = null
     this.upcoming = []
     this.pausedAt = null
     this.heardTime = 0
@@ -295,6 +364,8 @@ export class LocalMixPlayer {
     this.timeline = state.timeline
     this.end = state.end
     this.nextCommitted = state.next_committed
+    this.committedSongId = state.committed_song_id ?? null
+    this.nextDue = state.next_due
     this.upcoming = state.transitions ?? []
   }
 

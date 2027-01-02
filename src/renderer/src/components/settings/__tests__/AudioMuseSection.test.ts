@@ -6,7 +6,12 @@ import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import { i18n } from '@/i18n'
 import { emitter } from '@/emitter'
-import { getAudioMuseSettings, getAudioMuseStatus } from '@/services/connect/audiomuse'
+import {
+  getAudioMuseSettings,
+  getAudioMuseStatus,
+  saveAudioMuseSettings,
+} from '@/services/connect/audiomuse'
+import { ConnectApiError } from '@/services/connect/http'
 import AudioMuseSection from '../AudioMuseSection.vue'
 
 vi.mock('@/services/connect/audiomuse', () => ({
@@ -56,6 +61,23 @@ describe('AudioMuseSection', () => {
     wrapper.unmount()
   })
 
+  it('asks for the token again when the address moves', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const toast = vi.fn()
+    emitter.on('toast', toast)
+    const wrapper = mountSection()
+    await flushPromises()
+    vi.mocked(saveAudioMuseSettings).mockRejectedValue(
+      new ConnectApiError('', { detail: 'key_required' }, 422),
+    )
+    await wrapper.get('input').setValue('http://elsewhere')
+    await wrapper.get('input').trigger('keyup.enter')
+    await flushPromises()
+    expect(toast.mock.calls[0]![0].message).toBe(i18n.global.t('settings.audiomuseKeyRequired'))
+    emitter.off('toast', toast)
+    wrapper.unmount()
+  })
+
   it('leaves an address being typed alone', async () => {
     const wrapper = mountSection()
     await flushPromises()
@@ -66,6 +88,23 @@ describe('AudioMuseSection', () => {
     await flushPromises()
 
     expect((wrapper.get('input').element as HTMLInputElement).value).toBe('http://typing')
+    wrapper.unmount()
+  })
+
+  it('says it at each field where only the address is lent', async () => {
+    vi.mocked(getAudioMuseSettings).mockResolvedValue({
+      ...LENT,
+      key: { ...LENT.key, fromServer: false },
+    })
+    const wrapper = mountSection()
+    await flushPromises()
+
+    expect(wrapper.find('.section-head .setting-scopes').exists()).toBe(false)
+    const marks = wrapper.findAll('.setting-scopes button').map((b) => b.attributes('aria-label'))
+    expect(marks).toEqual([
+      i18n.global.t('settings.scope.lent'),
+      i18n.global.t('settings.scope.everyone'),
+    ])
     wrapper.unmount()
   })
 

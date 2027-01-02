@@ -1,0 +1,37 @@
+<template>
+  <!-- Nothing where Beacon has no application key of its own: no key of
+     - the administrator's would help. -->
+  <div v-if="failure || (link && link.state !== 'unavailable')" class="setting">
+    <h3 class="text-body-large acoustid-setting__head">AcoustID</h3>
+    <p v-if="failure" class="setting__hint">{{ failure }}</p>
+    <tag-acoust-id v-else :link="link" @update:link="link = $event" />
+  </div>
+</template>
+
+<script lang="ts">
+import TagAcoustId from '@/components/tagging/TagAcoustId.vue'
+import { describeTagError, getAcoustId, type AcoustIdLink } from '@/services/connect/tagging'
+
+/** The installation's AcoustID key, for recognising songs by their sound
+ * while matching tags. On the tab only who edits tags gets. */
+export default {
+  name: 'AcoustIdSetting',
+  components: { TagAcoustId },
+  data() {
+    return { link: null as AcoustIdLink | null, failure: '' }
+  },
+  async created() {
+    try {
+      this.link = await getAcoustId()
+    } catch (error) {
+      this.failure = describeTagError(error, this.$t)
+    }
+  },
+}
+</script>
+
+<style scoped>
+.acoustid-setting__head {
+  margin-bottom: 8px;
+}
+</style>

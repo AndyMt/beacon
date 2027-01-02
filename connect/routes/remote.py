@@ -26,6 +26,7 @@ import secrets
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -42,7 +43,12 @@ from core import fanart, mdns
 from core.auth import require_token
 from core.party import party
 from core.remote import remote
-from core.session import SessionState, get_session
+from core.session import (
+    SessionState,
+    registry,
+    require_authenticated_session,
+    still_signed_in,
+)
 from core.state import PORT, get_local_ip
 from routes.coverart import cover_image
 from routes.radio import radio_favicon as _fetch_radio_favicon
@@ -51,9 +57,16 @@ from routes.waveform import get_waveform as _fetch_waveform
 logger = logging.getLogger("connect.remote")
 router = APIRouter(prefix="/remote")
 
+# What only the app's own signed-in window may ask.
+_RENDERER = [Depends(require_token), Depends(require_authenticated_session)]
+
 # How long a phone-issued data query (tracks/playlists/radio-stations) waits
 # for the renderer to answer via POST /query-response before giving up.
 QUERY_TIMEOUT = 8.0
+
+# AudioMuse-AI puts a mix together out of the whole library, which takes it
+# seconds on a small machine.
+SONIC_QUERY_TIMEOUT = 30.0
 
 # Commands get their own, much longer budget. A query is a library lookup
 # the renderer answers in milliseconds, but a command is only acked once
@@ -102,19 +115,19 @@ def require_remote_password(
 # ── Control plane (renderer -> connect, CONNECT_TOKEN) ──────────────────────
 
 
-@router.post("/enable", dependencies=[Depends(require_token)])
+@router.post("/enable", dependencies=_RENDERER)
 async def enable_remote():
     password, pin = remote.enable()
     return {"password": password, "pin": pin, "lan_ip": get_local_ip(), "port": PORT}
 
 
-@router.post("/disable", dependencies=[Depends(require_token)])
+@router.post("/disable", dependencies=_RENDERER)
 async def disable_remote():
     remote.disable()
     return {"success": True}
 
 
-@router.get("/status", dependencies=[Depends(require_token)])
+@router.get("/status", dependencies=_RENDERER)
 async def remote_status():
     # Never re-serves `password` — only /enable's direct response does, so a
     # renderer that lost its copy (e.g. app restarted) can't silently pull it
@@ -135,7 +148,7 @@ async def remote_status():
     }
 
 
-@router.post("/keepalive", dependencies=[Depends(require_token)])
+@router.post("/keepalive", dependencies=_RENDERER)
 async def remote_keepalive():
     remote.touch_keepalive()
     return {"success": True}
@@ -153,23 +166,26 @@ class QueryResponseRequest(BaseModel):
     data: dict
 
 
-@router.post("/state", dependencies=[Depends(require_token)])
-async def push_state(req: StateSnapshotRequest):
+@router.post("/state", dependencies=_RENDERER)
+async def push_state(
+    req: StateSnapshotRequest, session: SessionState = Depends(require_authenticated_session)
+):
     remote.snapshot = req.snapshot
+    remote.session_id = session.session_id
     remote.snapshot_at = time.time()
     await remote.event_bus.broadcast(req.snapshot)
-    await party.receive_snapshot(req.snapshot)
+    await party.receive_snapshot(req.snapshot, session.session_id)
     return {"success": True}
 
 
-@router.post("/query-response", dependencies=[Depends(require_token)])
+@router.post("/query-response", dependencies=_RENDERER)
 async def query_response(req: QueryResponseRequest):
     remote.resolve_pending(req.request_id, req.data)
     return {"success": True}
 
 
-@router.get("/agent-events", dependencies=[Depends(require_token)])
-async def agent_events():
+@router.get("/agent-events", dependencies=_RENDERER)
+async def agent_events(still_in: Callable[[], bool] = Depends(still_signed_in)):
     """The renderer's single long-lived SSE subscription — carries both
     playback commands and data-query requests issued by phones. Flips
     renderer_connected for the duration of the connection so phone-facing
@@ -182,9 +198,11 @@ async def agent_events():
     async def generator():
         try:
             yield "retry: 2000\n\n"
-            while True:
+            while still_in():
                 try:
                     payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    if not still_in():
+                        return
                     yield f"data: {json.dumps(payload)}\n\n"
                 except TimeoutError:
                     yield ": heartbeat\n\n"
@@ -319,7 +337,7 @@ async def relay_command(command_type: str, payload: dict) -> None:
         raise HTTPException(status_code=502, detail=str(result["error"]))
 
 
-async def relay_query(query_type: str, payload: dict) -> dict:
+async def relay_query(query_type: str, payload: dict, timeout: float = QUERY_TIMEOUT) -> dict:
     if not remote.renderer_connected:
         raise HTTPException(status_code=503, detail="Beacon is not connected")
     request_id = uuid.uuid4().hex
@@ -328,7 +346,7 @@ async def relay_query(query_type: str, payload: dict) -> dict:
         {"kind": "query", "request_id": request_id, "type": query_type, "payload": payload}
     )
     try:
-        return await asyncio.wait_for(future, timeout=QUERY_TIMEOUT)
+        return await asyncio.wait_for(future, timeout=timeout)
     except TimeoutError:
         raise HTTPException(status_code=504, detail="Beacon did not respond in time")
     finally:
@@ -435,6 +453,36 @@ async def get_home():
     """The phone's Home page: recent, newest, top, rediscover and discover
     shelves in one answer, the same lists the app's own Home builds."""
     return await relay_query("home-request", {})
+
+
+@router.get("/home/rediscover", dependencies=[Depends(require_remote_password)])
+async def get_rediscover():
+    """A fresh draw for Home's Rediscover shelf."""
+    return await relay_query("rediscover-request", {})
+
+
+@router.get("/home/sonic", dependencies=[Depends(require_remote_password)])
+async def get_sonic_home():
+    """The moods and themes AudioMuse-AI has mixes for, empty without it."""
+    return await relay_query("sonic-home-request", {}, SONIC_QUERY_TIMEOUT)
+
+
+@router.get("/home/sounds-like-you", dependencies=[Depends(require_remote_password)])
+async def get_sounds_like_you():
+    """A fresh draw of Home's "Sounds like you", empty without AudioMuse-AI."""
+    return await relay_query("sounds-like-you-request", {}, SONIC_QUERY_TIMEOUT)
+
+
+@router.get("/song-info", dependencies=[Depends(require_remote_password)])
+async def get_song_info(song: str, locale: str = ""):
+    """What the app's info dialog shows of a song, labelled in `locale`."""
+    return await relay_query("song-info-request", {"songId": song, "locale": locale})
+
+
+@router.get("/song-artists", dependencies=[Depends(require_remote_password)])
+async def get_song_artists(song: str):
+    """Every artist a song credits, where the library has a page for them."""
+    return await relay_query("song-artists-request", {"songId": song})
 
 
 @router.get("/backdrop", dependencies=[Depends(require_remote_password)])
@@ -547,6 +595,12 @@ async def list_playlists():
     return await relay_query("playlists-request", {})
 
 
+@router.get("/playlist-choices", dependencies=[Depends(require_remote_password)])
+async def list_playlist_choices(song: str):
+    """The playlists "Add to playlist" offers for this song."""
+    return await relay_query("playlist-choices-request", {"songId": song})
+
+
 @router.get("/playlists/{playlist_id}", dependencies=[Depends(require_remote_password)])
 async def get_playlist(playlist_id: str):
     return await relay_query("playlist-request", {"playlistId": playlist_id})
@@ -590,12 +644,25 @@ async def get_device_volume(type: str, name: str):
 # password.
 
 
+def _window_session() -> SessionState:
+    """The session of the window the phone steers. The phone itself is not
+    signed in and is not told anything it could sign in with."""
+    session = registry.get(remote.session_id) if remote.session_id else None
+    if session is None or not session.authenticated:
+        raise HTTPException(status_code=503, detail="Beacon is not connected")
+    return session
+
+
 @router.get("/cover-art", dependencies=[Depends(require_remote_password)])
-async def remote_cover_art(id: str, session: SessionState = Depends(get_session)):
+async def remote_cover_art(
+    id: str,
+    size: int = Query(300, ge=1, le=1200),
+    session: SessionState = Depends(_window_session),
+):
     """The image itself, not a redirect to the media server: that URL
     carries the server's own credentials, which a phone has no business
     holding either (see cover_image)."""
-    return await cover_image(session.media, id)
+    return await cover_image(session.media, id, size)
 
 
 @router.get("/fanart", dependencies=[Depends(require_remote_password)])
@@ -638,7 +705,7 @@ async def remote_radio_favicon(url: str = "", min_size: int = 0, hint: str = "")
 
 
 @router.get("/waveform", dependencies=[Depends(require_remote_password)])
-async def remote_waveform(id: str, session: SessionState = Depends(get_session)):
+async def remote_waveform(id: str, session: SessionState = Depends(_window_session)):
     """Thin re-export of routes/waveform.py under the phone's own auth, so
     its Now Playing screen can draw the same waveform seek bar the app has
     (SongWaveform.vue) instead of a plain slider.

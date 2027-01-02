@@ -1,8 +1,9 @@
 import { defineStore } from 'pinia'
 import { calculateReplayGain, type ReplayGainSettings } from '@/services/replayGain'
-import { load as loadStreamQuality } from '@/services/streamQuality'
+import { getAudioEngine } from '@/services/audioEngine'
+import { load as loadStreamQuality, prefersHls } from '@/services/streamQuality'
 import { useConnectStore } from './connect'
-import { useTransitionsStore } from './transitions'
+import { useTransitionsStore, type MixInKind } from './transitions'
 import type { MixTransition } from '@/services/connect/types'
 import type { Song } from '@/types/library'
 import { isExternalSong } from '@/services/playback/preview'
@@ -18,7 +19,7 @@ import { previewActions } from './playback/preview'
 import { queueActions } from './playback/queue'
 import { settingsActions } from './playback/settings'
 import type { PlaybackContext } from './playback/context'
-import type { PlaybackState, QueueMoveTarget } from './playback/state'
+import type { MixInWait, PlaybackState, QueueMoveTarget } from './playback/state'
 
 // Re-exported for stores/auth.ts's logout, which has always reached for it
 // here — see persistence.ts for what it does.
@@ -74,6 +75,7 @@ export const usePlaybackStore = defineStore('playback', {
       localPosition: 0,
       bufferedPosition: 0,
       mixNextLocked: false,
+      mixLockedSongIds: null,
       mixTransitions: [],
       preview: null,
       duration: 0,
@@ -92,6 +94,7 @@ export const usePlaybackStore = defineStore('playback', {
       activeLocalStream: null,
       radioStation: null,
       radioBuffering: false,
+      fadingOut: null,
       radioConnectionLost: false,
       initialized: false,
     }
@@ -138,6 +141,7 @@ export const usePlaybackStore = defineStore('playback', {
       if (state.preview)
         return state.preview.songs[state.preview.picks[state.preview.index]!] ?? null
       if (state.radioStation) return null
+      if (state.fadingOut) return state.fadingOut.song
       return state.currentIndex >= 0 ? (state.queue[state.currentIndex] ?? null) : null
     },
     /** Whether what plays is a library song - not a station, not a
@@ -150,20 +154,69 @@ export const usePlaybackStore = defineStore('playback', {
     /** Where the queue itself stands, station or no station — the song a
      * shuffle toggle re-pins around, "play next" inserts after and "clear
      * queue" keeps. Identical to currentSong whenever no station is
-     * playing; the two only differ for the span of one. */
+     * playing and none is fading in (fadingOut). */
     queuedSong(state): Song | null {
       return state.currentIndex >= 0 ? (state.queue[state.currentIndex] ?? null) : null
     },
-    /** The queue position the mix has settled on as the next song (see
-     * mixNextLocked), or -1. Every queue edit keeps that song right after
-     * the current one: connect no longer takes a change there, and a
-     * queue showing something else next would be wrong the moment the
-     * transition is heard. Not under repeat-one, where the mix plays the
-     * current song again whatever comes next in the queue. */
-    lockedNextIndex(state): number {
-      if (!state.mixNextLocked || state.repeatMode === 'one' || state.radioStation) return -1
-      const next = state.currentIndex + 1
-      return next > 0 && next < state.queue.length ? next : -1
+    /** Where in it the queue's song stands: at its start for one that is still
+     * to fade in, and where a preview interrupted it. */
+    queuedPosition(state): number {
+      if (state.preview) return state.preview.resumeAt
+      return state.fadingOut ? 0 : state.localPosition
+    },
+    /** Both queue orders as JSON, for persistNow(). A getter, so that they
+     * are only walked again once the queue or a song in it has changed. */
+    queueJson(state): string {
+      return JSON.stringify({ queue: state.queue, originalQueue: state.originalQueue })
+    },
+    /** The place of the song heard in the queue, for those who are told both.
+     * Not currentIndex while another one waits to fade in; -1 for a song that
+     * has left the queue. */
+    heardIndex(state): number {
+      if (!state.fadingOut) return state.currentIndex
+      const ids = state.queue.map((song) => song.id)
+      const id = state.fadingOut.song.id
+      // A song queued twice: the one before the picked song was playing.
+      const before = ids.slice(0, state.currentIndex).lastIndexOf(id)
+      return before >= 0 ? before : ids.indexOf(id)
+    },
+    /** The queue positions of the songs the mix has settled on after the
+     * current one (see mixNextLocked), in the order they play. Mostly one,
+     * right behind it; further on where the mix passed over a song whose
+     * server is away, and more than one where a very short song is rendered
+     * whole. connect no longer takes a change to them, so every queue edit
+     * keeps them where they are, and other songs from getting in between:
+     * the queue would be wrong the moment the transition is heard. Not under
+     * repeat-one, where the mix plays the current song again whatever comes
+     * next in the queue. */
+    lockedIndexes(state): number[] {
+      if (!state.mixNextLocked || state.repeatMode === 'one' || state.radioStation) return []
+      const { queue, currentIndex } = state
+      if (currentIndex < 0) return []
+      if (state.mixLockedSongIds === null) {
+        if (currentIndex + 1 < queue.length) return [currentIndex + 1]
+        return state.repeatMode === 'all' && queue.length > 1 ? [0] : []
+      }
+      // In play order, which goes on at the start of a repeating queue.
+      const ahead = [...queue.keys()].slice(currentIndex + 1)
+      ahead.push(...[...queue.keys()].slice(0, currentIndex))
+      const places: number[] = []
+      for (const id of state.mixLockedSongIds) {
+        const step = ahead.findIndex((place) => queue[place]!.id === id)
+        if (step < 0) continue
+        places.push(ahead[step]!)
+        ahead.splice(0, step + 1)
+      }
+      return places
+    },
+    /** The last of lockedIndexes, or -1: what is added goes in after it. */
+    lockedNextIndex(): number {
+      return this.lockedIndexes.at(-1) ?? -1
+    },
+    /** Where "play next" puts a song. In front of the current one where the
+     * locked songs are those a repeating queue starts over with. */
+    playNextIndex(): number {
+      return (this.lockedIndexes.at(-1) ?? this.currentIndex) + 1
     },
     /** Whether sorting the queue by BPM (sortQueueByBpm) is worth offering:
      * only with DJ mixes on, where neighbouring tempos decide whether two
@@ -181,25 +234,28 @@ export const usePlaybackStore = defineStore('playback', {
       return (from, where) => {
         const last = this.queue.length - 1
         if (from < 0 || from > last) return null
-        if (from === this.currentIndex || from === this.lockedNextIndex) return null
+        if (from === this.currentIndex || this.lockedIndexes.includes(from)) return null
         let to: number
         if (where === 'end') {
+          // The end would be in front of a locked song at the start.
+          if (this.playNextIndex <= this.currentIndex) return null
           to = last
         } else {
-          const insertBefore = Math.max(this.currentIndex, this.lockedNextIndex) + 1
+          const insertBefore = this.playNextIndex
           to = insertBefore > from ? insertBefore - 1 : insertBefore
         }
         return to === from ? null : to
       }
     },
     /** How the current song blends into the next, once the mix has
-     * planned it - a crossfade's change comes before the song's own end. */
+     * planned it - a crossfade's change comes before the song's own end. Not
+     * how it did the last time it played, which is listed as well. */
     upcomingTransition(state): MixTransition | null {
-      const song = state.currentIndex >= 0 ? state.queue[state.currentIndex] : undefined
+      const song = state.fadingOut?.song ?? state.queue[state.currentIndex]
       if (!song || state.radioStation || state.preview) return null
       let found: MixTransition | null = null
       for (const transition of state.mixTransitions) {
-        if (transition.song_id === song.id) found = transition
+        if (transition.song_id === song.id && !transition.passed) found = transition
       }
       return found
     },
@@ -207,7 +263,7 @@ export const usePlaybackStore = defineStore('playback', {
      * song reaches its `end` - the previous song is heard under it from the
      * change until then. A song repeating into itself has none. */
     incomingTransition(state): MixTransition | null {
-      const song = state.currentIndex >= 0 ? state.queue[state.currentIndex] : undefined
+      const song = state.fadingOut?.song ?? state.queue[state.currentIndex]
       if (!song || state.radioStation || state.preview) return null
       let found: MixTransition | null = null
       for (const t of state.mixTransitions) {
@@ -215,8 +271,42 @@ export const usePlaybackStore = defineStore('playback', {
       }
       return found
     },
+    /** Whether songs can be mixed in by hand at all (mixIn()): with Crossfade
+     * on, over a song that plays. */
+    mixInAvailable(state): boolean {
+      return (
+        useTransitionsStore().mode === 'crossfade' &&
+        state.isPlaying &&
+        !state.radioStation &&
+        !state.preview &&
+        this.currentSong !== null
+      )
+    },
+    /** Functions, here and below, for what is not reactive: asked anew
+     * whenever a menu opens. */
+    mixInWait(): (kind: MixInKind) => MixInWait {
+      return (kind) => {
+        if (kind === 'beatmix') return 'beatmix'
+        // A browser with a Web Audio graph plays the two side by side.
+        const alone = !this.isCasting && getAudioEngine().canCrossfade && !prefersHls()
+        return alone ? 'now' : 'lead'
+      }
+    },
+    /** Whether the queue's song at `index`, or without one a song from
+     * elsewhere, can be mixed in now. Not while one is on its way, nor once
+     * the mix has settled on the next song: the running mix would refuse, and
+     * the pick would cut in after all. That next song itself is fine. */
+    mixInReady(state): (kind: MixInKind, index?: number) => boolean {
+      return (kind, index = -1) => {
+        if (!this.mixInAvailable || state.fadingOut) return false
+        if (index >= 0 && index === state.currentIndex) return false
+        if (!state.mixNextLocked) return true
+        return index >= 0 && (this.mixInWait(kind) === 'now' || index === this.lockedIndexes[0])
+      }
+    },
     hasNext(state): boolean {
       if (state.preview) return true // the next excerpt, or the end of it
+      if (state.fadingOut) return true // the song waiting, which Next starts
       if (state.repeatMode !== 'off') return state.queue.length > 0
       return state.currentIndex < state.queue.length - 1
     },

@@ -3,6 +3,7 @@ import { getAudioEngine } from '@/services/audioEngine'
 import * as client from '@/services/connect/localMix'
 import { ConnectApiError } from '@/services/connect/http'
 import { prefersHls } from '@/services/streamQuality'
+import type { MixTransition } from '@/services/connect/types'
 import { makeSong } from '@/stores/__tests__/fixtures'
 import { getLocalMix, LocalMixPlayer, upcomingSongs } from '../localMix'
 
@@ -10,6 +11,7 @@ vi.mock('@/services/audioEngine', () => ({ getAudioEngine: vi.fn() }))
 vi.mock('@/services/connect/localMix', () => ({
   startLocalMix: vi.fn(),
   startLocalPreview: vi.fn(),
+  fadeLocalMix: vi.fn(),
   updateLocalMixQueue: vi.fn().mockResolvedValue({}),
   pauseLocalMix: vi.fn().mockResolvedValue({}),
   resumeLocalMix: vi.fn().mockResolvedValue({}),
@@ -28,6 +30,7 @@ const state = (epoch = 'e1', end: number | null = null, nextCommitted = false) =
   epoch,
   end,
   next_committed: nextCommitted,
+  next_due: 20,
   transitions: [],
   timeline: [
     { t: 0, song_id: 'a', queue_index: 0, position: 0, playing: true, rate: 1, start: true },
@@ -265,6 +268,50 @@ describe('LocalMixPlayer', () => {
     expect(mix.nextLocked).toBe(false)
   })
 
+  it('names the songs that are settled', async () => {
+    vi.useFakeTimers()
+    engine()
+    const begun = state()
+    const entry = { queue_index: 2, position: 0, playing: true, rate: 1, start: true }
+    const rendered = {
+      ...begun,
+      timeline: [...begun.timeline, { ...entry, t: 30, song_id: 'c' }],
+    }
+    vi.mocked(client.startLocalMix).mockResolvedValue(begun)
+    vi.mocked(client.fetchLocalMixTimeline)
+      .mockResolvedValueOnce({ ...begun, next_committed: true, committed_song_id: 'c' })
+      .mockResolvedValue(rendered)
+    const mix = new LocalMixPlayer()
+    await mix.start(startOptions())
+    mix.heard(10)
+    expect(mix.lockedSongIds).toEqual([])
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(mix.lockedSongIds).toEqual(['c'])
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(mix.lockedSongIds).toEqual(['c'])
+    mix.heard(31)
+    expect(mix.lockedSongIds).toEqual([])
+    mix.stop()
+  })
+
+  it('says which changes have been heard already', async () => {
+    engine()
+    const change = { song_id: 'a', next_song_id: 'b' } as MixTransition
+    const transitions = [
+      { ...change, at: 20 },
+      { ...change, at: null },
+    ]
+    vi.mocked(client.startLocalMix).mockResolvedValue({ ...state(), transitions })
+    const mix = new LocalMixPlayer()
+    await mix.start(startOptions())
+    mix.heard(19)
+    expect(mix.transitions.some((t) => t.passed)).toBe(false)
+    mix.heard(20)
+    expect(mix.transitions.map((t) => t.passed)).toEqual([true, false])
+    expect(mix.transitions).toBe(mix.transitions)
+    mix.stop()
+  })
+
   it('starts a preview and hands it to the element like a mix', async () => {
     const fake = engine()
     vi.mocked(client.startLocalPreview).mockResolvedValue(state('p1'))
@@ -286,6 +333,37 @@ describe('LocalMixPlayer', () => {
     expect(client.pauseLocalMix).not.toHaveBeenCalled()
     expect(client.updateLocalMixQueue).not.toHaveBeenCalled()
     expect(client.stopLocalMix).not.toHaveBeenCalled()
+  })
+})
+
+describe('fading to a picked song', () => {
+  it('stays in the run and says when the song is due, better once it is rendered', async () => {
+    engine()
+    vi.mocked(client.startLocalMix).mockResolvedValue(state())
+    const mix = new LocalMixPlayer()
+    await mix.start(startOptions())
+    mix.heard(5)
+    const songs = upcomingSongs(queue, 2, 'off', OFF)
+    const { transitions } = startOptions()
+
+    vi.mocked(client.fadeLocalMix).mockResolvedValue({ ...state(), next_due: 25, fading: true })
+    expect(await mix.fadeTo(songs, 'off', transitions)).toBe(true)
+    expect(client.fadeLocalMix).toHaveBeenCalledWith(
+      mix.player,
+      expect.objectContaining({ songs, stream_time: 5 }),
+    )
+    expect(mix.nextStartsIn).toBe(20)
+
+    const picked = { ...state().timeline[0]!, t: 27, song_id: 'c', queue_index: 2 }
+    vi.mocked(client.fadeLocalMix).mockResolvedValue({
+      ...state(),
+      timeline: [...state().timeline, picked],
+      next_due: 40,
+      fading: false,
+    })
+    expect(await mix.fadeTo(songs, 'off', transitions)).toBe(false)
+    expect(mix.nextStartsIn).toBe(22)
+    mix.stop()
   })
 })
 

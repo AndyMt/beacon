@@ -15,6 +15,7 @@ a device key made by that session (routes/device_link.py), never from a
 request: this is a dated record of what somebody listened to.
 """
 
+import bisect
 import json
 import logging
 import os
@@ -96,6 +97,17 @@ _LYRICS_OFFSETS_SCHEMA = (
     )""",
 )
 
+_LYRICS_SHEETS_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS lyrics_sheets (
+        account_id INTEGER NOT NULL REFERENCES accounts (id),
+        song_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        remote_id TEXT NOT NULL,
+        picked INTEGER NOT NULL,
+        PRIMARY KEY (account_id, song_id)
+    )""",
+)
+
 # Noted when the key is made: a device has no session to ask later.
 _KEY_RIGHTS_SCHEMA = (
     "ALTER TABLE device_keys ADD COLUMN may_read_api_keys INTEGER NOT NULL DEFAULT 0",
@@ -129,7 +141,7 @@ _HISTORY_EPOCH_SCHEMA = (
 _KEY_MEDIA_LOGIN_SCHEMA = ("ALTER TABLE device_keys ADD COLUMN media_login BLOB",)
 
 # The connect session the key was made in: every device of an account
-# computes the same one (services/connect/session-id.ts), so what a key
+# shares it (core/session_keys.py), so what a key
 # starts there is what a browser of that account sees.
 _KEY_SESSION_SCHEMA = ("ALTER TABLE device_keys ADD COLUMN session_id TEXT",)
 
@@ -310,6 +322,20 @@ def _add_lyrics_offsets(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+def _add_lyrics_sheets(conn: sqlite3.Connection) -> None:
+    for statement in _LYRICS_SHEETS_SCHEMA:
+        conn.execute(statement)
+
+
+def _add_offset_sheets(conn: sqlite3.Connection) -> None:
+    """The sheet a correction was made for; NULL for one from before this was
+    kept."""
+    have = {row["name"] for row in conn.execute("PRAGMA table_info(lyrics_offsets)")}
+    for column in ("source", "remote_id"):
+        if column not in have:
+            conn.execute(f"ALTER TABLE lyrics_offsets ADD COLUMN {column} TEXT")
+
+
 def _add_key_rights(conn: sqlite3.Connection) -> None:
     for statement in _KEY_RIGHTS_SCHEMA:
         conn.execute(statement)
@@ -401,6 +427,8 @@ _MIGRATIONS = (
     _add_milkdrop_presets,
     _add_key_library_password,
     _join_imported_twins,
+    _add_lyrics_sheets,
+    _add_offset_sheets,
 )
 
 
@@ -434,7 +462,7 @@ def _database() -> Iterator[sqlite3.Connection]:
 @contextmanager
 def transaction() -> Iterator[sqlite3.Connection]:
     """For the other tables in this database (core/device_keys.py,
-    core/lyrics_offsets.py)."""
+    core/lyrics_offsets.py, core/lyrics_sheets.py)."""
     with _lock, _database() as conn:
         yield conn
 
@@ -677,6 +705,37 @@ def record(account: Account, listen: dict, now: float | None = None) -> bool:
     return True
 
 
+# Sources Beacon no longer imports from. What came from them cannot be fetched
+# again, so no other import replaces it; a failed attempt with one is no import
+# at all, since it cannot be tried again.
+_RETIRED_SOURCES = ("lastfm",)
+
+# Two services rarely note the same play in the same second.
+_SAME_IMPORTED_PLAY_SECONDS = 120
+
+
+def _without_retired(conn: sqlite3.Connection, account_id: int, listens: list[dict]) -> list[dict]:
+    """`listens` less the plays a retired source has brought already."""
+    there: dict[tuple, list[int]] = {}
+    marks = ", ".join("?" * len(_RETIRED_SOURCES))
+    for ts, title, artist in conn.execute(
+        f"SELECT ts, title, artist FROM listens WHERE account_id = ? AND source IN ({marks})"
+        " ORDER BY ts",
+        (account_id, *_RETIRED_SOURCES),
+    ):
+        there.setdefault((_name_key(title or ""), _name_key(artist or "")), []).append(ts)
+    if not there:
+        return listens
+
+    def is_there(entry: dict) -> bool:
+        key = (_name_key(entry.get("title") or ""), _name_key(entry.get("artist") or ""))
+        times = there.get(key, [])
+        at = bisect.bisect_left(times, entry["ts"] - _SAME_IMPORTED_PLAY_SECONDS)
+        return at < len(times) and times[at] <= entry["ts"] + _SAME_IMPORTED_PLAY_SECONDS
+
+    return [entry for entry in listens if not is_there(entry)]
+
+
 def replace_imported(
     account: Account, source: str, listens: list[dict], since: int | None = None
 ) -> int:
@@ -686,7 +745,7 @@ def replace_imported(
 
     An import covering only the time from `since` on replaces only that time:
     fetching a year again must not throw away the whole history an earlier
-    import brought."""
+    import brought. One that found nothing replaces nothing."""
     with _lock, _database() as conn:
         account_id = _account_id(conn, account)
         cutoff = conn.execute(
@@ -701,10 +760,14 @@ def replace_imported(
                 and (since is None or entry["ts"] >= since)
             ]
         )
-        if since is None:
-            _delete_listens(conn, account_id, "source != ?", (_OWN_SOURCE,))
-        else:
-            _delete_listens(conn, account_id, "source != ? AND ts >= ?", (_OWN_SOURCE, since))
+        kept = _without_retired(conn, account_id, kept)
+        if listens:
+            stays = (_OWN_SOURCE, *_RETIRED_SOURCES)
+            replaced = f"source NOT IN ({', '.join('?' * len(stays))})"
+            if since is None:
+                _delete_listens(conn, account_id, replaced, stays)
+            else:
+                _delete_listens(conn, account_id, f"{replaced} AND ts >= ?", (*stays, since))
         _insert_listens(conn, account_id, ({**entry, "source": source} for entry in kept))
         _write_account_field(conn, account_id, "import_state", {"status": "done", "source": source})
         _forget_streak(conn, account_id)
@@ -715,11 +778,6 @@ def mark_import_failed(account: Account, source: str, error: str) -> None:
     with _lock, _database() as conn:
         state = {"status": "failed", "source": source, "error": error}
         _write_account_field(conn, _account_id(conn, account), "import_state", state)
-
-
-# Sources Beacon no longer imports from. What came from them stays; a failed
-# attempt with one is no import at all, since it cannot be tried again.
-_RETIRED_SOURCES = ("lastfm",)
 
 
 def import_state(account: Account) -> dict:

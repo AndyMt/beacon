@@ -1,10 +1,10 @@
-import { fireCommand, sendCommand } from '../api.js';
+import { fireCommand, sendCommand, sendReportedCommand } from '../api.js';
 import { registerRoute } from '../router.js';
 import { state, subscribe } from '../state.js';
 import { createArt } from '../art.js';
 import { openActionSheet } from '../sheet.js';
 import { onLongPress } from '../long-press.js';
-import { favoriteAction } from '../favorite.js';
+import { currentSongActions, mixInActions } from '../song-actions.js';
 import { t } from '../i18n.js';
 
 // Pointer-based drag-to-reorder (works for touch and mouse alike, unlike
@@ -26,6 +26,12 @@ import { t } from '../i18n.js';
 // to hold its place, so the scrollbar and scroll position behave exactly
 // as if every row were really there.
 const OVERSCAN = 6;
+// The load button's label for each state - why it is greyed out, where it is.
+const LOAD_TITLES = {
+  ready: 'queue.serverLoad',
+  current: 'queue.serverLoadCurrent',
+  empty: 'queue.serverLoadEmpty',
+};
 // Matches .row's CSS (48px art + 6px*2 padding + 1px border, and its own
 // 60px min-height) — only used to size the very first render, before
 // renderWindow() below measures an actual row and corrects it.
@@ -36,7 +42,24 @@ const EDGE_SCROLL_ZONE_PX = 64;
 const EDGE_SCROLL_MAX_PX_PER_S = 1400;
 
 export function renderQueue(root) {
-  root.innerHTML = `<h1 class="view-title">${t('queue.title')}</h1><div class="list" id="queue-list"></div>`;
+  root.innerHTML = `
+    <div class="view-head">
+      <h1 class="view-title">${t('queue.title')}</h1>
+      <button type="button" class="row-action hidden" id="queue-save"><i class="mdi mdi-cloud-upload-outline"></i></button>
+      <button type="button" class="row-action hidden" id="queue-load"><i class="mdi mdi-cloud-download-outline"></i></button>
+      <button type="button" class="row-action hidden" id="queue-clear" title="${t('queue.clear')}"
+              aria-label="${t('queue.clear')}"><i class="mdi mdi-notification-clear-all"></i></button>
+    </div>
+    <div class="list" id="queue-list"></div>
+    <div class="queue-repeat-note hidden" id="queue-repeats">
+      <i class="mdi mdi-repeat"></i><span>${t('queue.repeatsFromStart')}</span>
+    </div>`;
+  const saveBtn = root.querySelector('#queue-save');
+  const loadBtn = root.querySelector('#queue-load');
+  const clearBtn = root.querySelector('#queue-clear');
+  const repeats = root.querySelector('#queue-repeats');
+  // Which of the two is under way: both wait for the media server.
+  let serverQueueBusy = false;
   const list = root.querySelector('#queue-list');
 
   const topSpacer = document.createElement('div');
@@ -46,7 +69,12 @@ export function renderQueue(root) {
   list.append(topSpacer, bottomSpacer);
 
   let localQueue = [];
+  // Where the queue stands, and the song heard - another one while the
+  // picked song waits to fade in.
   let currentIndex = -1;
+  let heardIndex = -1;
+  // The songs the mix has settled on after the current one, in order.
+  let lockedIndexes = [];
   // dragFrom is the song being moved, overIndex/overHalf which side of
   // which row it would land on; dragY is where the finger last was, since
   // a finger held still at the edge keeps scrolling without moving.
@@ -81,7 +109,7 @@ export function renderQueue(root) {
 
   function buildRow(song, index) {
     const row = document.createElement('div');
-    row.className = 'row' + (index === currentIndex ? ' playing' : '');
+    row.className = 'row' + (index === heardIndex ? ' playing' : '');
     applyDragClasses(row, index);
     row.dataset.index = String(index);
 
@@ -94,6 +122,7 @@ export function renderQueue(root) {
     main.addEventListener('click', () => fireCommand('queue-jump', { index }));
     // On the whole row, the way a right click works anywhere on it.
     onLongPress(row, () => openQueueActions(song, index), {
+      enabled: () => !lockedIndexes.includes(index),
       onLift: (lifted) => row.classList.toggle('lifted', lifted),
       onDrag: (event) => startDrag(event, index),
     });
@@ -103,11 +132,18 @@ export function renderQueue(root) {
     const removeBtn = document.createElement('button');
     removeBtn.className = 'row-action';
     removeBtn.innerHTML = '<i class="mdi mdi-close"></i>';
+    removeBtn.disabled = index === currentIndex || lockedIndexes.includes(index);
     removeBtn.addEventListener('click', (event) => {
       event.stopPropagation();
       fireCommand('queue-remove', { index });
     });
     row.appendChild(removeBtn);
+    if (lockedIndexes.includes(index)) {
+      const lock = document.createElement('i');
+      lock.className = 'mdi mdi-lock-outline queue-lock';
+      lock.title = t('queue.nextLocked');
+      row.appendChild(lock);
+    }
 
     return row;
   }
@@ -129,7 +165,7 @@ export function renderQueue(root) {
     const key = `${start}-${end}|${localQueue
       .slice(start, end)
       .map((t) => t.id)
-      .join(',')}|${currentIndex}`;
+      .join(',')}|${currentIndex}|${heardIndex}|${lockedIndexes}`;
     if (key === lastWindowKey) return;
     lastWindowKey = key;
 
@@ -162,45 +198,43 @@ export function renderQueue(root) {
     }
   }
 
-  /** What the desktop queue's context menu offers, minus what the remote
-   * has no page for (album, artwork, info). */
+  /** What the app's own queue offers on a phone. */
   function openQueueActions(song, index) {
     if (dragFrom !== null) return;
     const isCurrent = index === currentIndex;
+    const fixed = isCurrent || lockedIndexes.includes(index);
+    // The songs a repeating queue starts over with: its end is in front of them.
+    const lockedAtStart = (lockedIndexes.at(-1) ?? currentIndex) < currentIndex;
     openActionSheet(
       [
         {
           label: t('action.play'),
           icon: 'mdi-play',
-          disabled: isCurrent,
+          disabled: index === heardIndex,
           onSelect: () => sendCommand('queue-jump', { index }),
         },
+        ...mixInActions({ index }),
         {
-          label: t('action.playNext'),
+          label: t(lockedIndexes.length ? 'queue.moveAfterNext' : 'action.playNext'),
           icon: 'mdi-skip-next-outline',
-          disabled: isCurrent || index === currentIndex + 1,
+          disabled: fixed || index === (lockedIndexes.at(-1) ?? currentIndex) + 1,
           onSelect: () => sendCommand('queue-move', { index, where: 'next' }),
         },
         {
           label: t('action.moveToEnd'),
           icon: 'mdi-arrow-collapse-down',
-          disabled: isCurrent || index === localQueue.length - 1,
+          disabled: fixed || lockedAtStart || index === localQueue.length - 1,
           onSelect: () => sendCommand('queue-move', { index, where: 'end' }),
         },
         {
           label: t('action.removeFromQueue'),
           icon: 'mdi-playlist-remove',
-          disabled: isCurrent,
+          disabled: fixed,
           onSelect: () => sendCommand('queue-remove', { index }),
         },
-        {
-          label: t('action.songRadio'),
-          icon: 'mdi-antenna',
-          onSelect: () => sendCommand('play-song-radio', { songId: song.id }),
-        },
-        favoriteAction(song),
-      ].filter(Boolean),
-      { title: song.title },
+        ...currentSongActions(song),
+      ],
+      { title: song.title, note: lockedIndexes.includes(index) ? t('queue.nextLocked') : null },
     );
   }
 
@@ -318,9 +352,14 @@ export function renderQueue(root) {
       // normal render(s) path.
       localQueue = [...localQueue];
       localQueue.splice(to, 0, ...localQueue.splice(from, 1));
-      if (currentIndex === from) currentIndex = to;
-      else if (from < currentIndex && to >= currentIndex) currentIndex -= 1;
-      else if (from > currentIndex && to <= currentIndex) currentIndex += 1;
+      const moved = (index) => {
+        if (index === from) return to;
+        if (from < index && to >= index) return index - 1;
+        if (from > index && to <= index) return index + 1;
+        return index;
+      };
+      currentIndex = moved(currentIndex);
+      heardIndex = moved(heardIndex);
     }
     lastWindowKey = null;
     renderWindow();
@@ -337,12 +376,60 @@ export function renderQueue(root) {
   function render(s) {
     if (dragFrom !== null) return; // don't fight an in-progress drag
     localQueue = s.snapshot.queue || [];
-    currentIndex = s.snapshot.queue_index;
+    heardIndex = s.snapshot.queue_index;
+    // An older app only says the one.
+    currentIndex = s.snapshot.queue_position ?? heardIndex;
+    lockedIndexes = s.snapshot.queue_locked_indexes ?? [];
+    renderToolbar(s.snapshot);
     renderWindow();
   }
 
+  function renderToolbar(snapshot) {
+    const server = snapshot.server_queue;
+    clearBtn.classList.toggle('hidden', localQueue.length < 2);
+    repeats.classList.toggle(
+      'hidden',
+      !localQueue.length || snapshot.repeat !== 'all' || Boolean(snapshot.radio),
+    );
+    saveBtn.classList.toggle('hidden', !server);
+    loadBtn.classList.toggle('hidden', !server);
+    if (!server) return;
+    saveBtn.disabled = serverQueueBusy || !server.can_save;
+    loadBtn.disabled = serverQueueBusy || server.load !== 'ready';
+    label(saveBtn, server.songs_elsewhere ? 'queue.serverSaveElsewhere' : 'queue.serverSave');
+    label(loadBtn, LOAD_TITLES[server.load] ?? LOAD_TITLES.ready);
+  }
+
+  function label(button, key) {
+    const text = t(key);
+    if (button.title === text) return;
+    button.title = text;
+    button.setAttribute('aria-label', text);
+  }
+
+  function runServerQueue(button, command) {
+    const icon = button.querySelector('i');
+    const idle = icon.className;
+    serverQueueBusy = true;
+    icon.className = 'mdi mdi-loading mdi-spin';
+    renderToolbar(state.snapshot);
+    sendReportedCommand(command)
+      .catch(() => {})
+      .finally(() => {
+        serverQueueBusy = false;
+        icon.className = idle;
+        renderToolbar(state.snapshot);
+      });
+  }
+
+  saveBtn.addEventListener('click', () => runServerQueue(saveBtn, 'server-queue-save'));
+  loadBtn.addEventListener('click', () => runServerQueue(loadBtn, 'server-queue-load'));
+  clearBtn.addEventListener('click', () => fireCommand('queue-clear'));
+
   const unsubscribe = subscribe(render);
   render(state);
+  // Another device may have saved since; nobody asked, so a failure is silent.
+  if (state.snapshot.server_queue) sendCommand('server-queue-refresh').catch(() => {});
 
   return () => {
     unsubscribe();

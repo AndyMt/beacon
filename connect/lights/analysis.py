@@ -87,6 +87,23 @@ _LULL_FADE_BEATS = 4
 _SWELL_FROM = 0.3
 _SWELL_DECAY_SECONDS = 0.5
 
+# The drums coming in: after this long without a strong hit, at least
+# _ENTRY_HITS of them within _ENTRY_SECONDS, _ENTRY_FULL_HITS of those full
+# ones. Strengths are against the song's hardest hits. Not only a fill: a beat
+# that simply sets in again starts with a kick that is none of the hardest. Of
+# 35 dance songs 20 have an entry, of 36 taken at random 13, mostly one or two.
+# At 20 s and full hits only it was 5 and 4, which missed most breakdowns.
+_ENTRY_HUSH_SECONDS = 12.0
+_ENTRY_SECONDS = 2.4
+_ENTRY_HITS = 4
+_ENTRY_FULL_HITS = 2
+_ENTRY_FULL = 0.9
+_ENTRY_STRONG = 0.6
+# Hits closer together count as one: whoever flashes on them must stay below
+# three flashes a second.
+_ENTRY_GAP_SECONDS = 0.28
+_HIT_WIDTH_SECONDS = 0.08
+
 
 @dataclass(frozen=True)
 class SongLights:
@@ -104,6 +121,11 @@ class SongLights:
     # breakdowns.
     lull: np.ndarray | None = None
     swell: np.ndarray | None = None
+    # The hits the drums come in with after a long hush, seconds
+    # (drum_entries).
+    entries: tuple[tuple[float, ...], ...] = ()
+    # When the hush before each of them began.
+    hushes: tuple[float, ...] = ()
 
     def rest_at(self, t: float) -> tuple[float, float]:
         """(lull, swell) at `t`."""
@@ -237,12 +259,60 @@ def swell_curve(full: np.ndarray, lull: np.ndarray) -> np.ndarray:
     return swell
 
 
+def _strong_hits(punch: np.ndarray) -> list[tuple[float, float]]:
+    """When the drums hit hard and how hard, against the song's hardest."""
+    hardest = float(np.percentile(punch, 99.5)) if len(punch) else 0.0
+    if hardest <= 0:
+        return []
+    width = int(_HIT_WIDTH_SECONDS * _FPS)
+    return [
+        (i / _FPS + _ENVELOPE_OFFSET, punch[i] / hardest)
+        for i in np.flatnonzero(punch >= _ENTRY_STRONG * hardest)
+        if punch[i] == punch[max(0, i - width) : i + width + 1].max()
+    ]
+
+
+def drum_entries(punch: np.ndarray) -> tuple[tuple[float, ...], ...]:
+    """Where the drums break into a song that had none for a while, as the
+    times of their first hits. Those are often played as a fill, so they are
+    taken as heard and not from the beat grid. Always an even number of them: what
+    turns over on each is back as it was after the last."""
+    hits = _strong_hits(punch)
+    entries = []
+    before = 0.0
+    for n, (start, strength) in enumerate(hits):
+        if start - before >= _ENTRY_HUSH_SECONDS:
+            entry = [(start, strength)]
+            for t, s in hits[n + 1 :]:
+                if t > start + _ENTRY_SECONDS:
+                    break
+                if t - entry[-1][0] >= _ENTRY_GAP_SECONDS:
+                    entry.append((t, s))
+            entry = entry[: len(entry) // 2 * 2]
+            full = sum(s >= _ENTRY_FULL for _, s in entry)
+            if len(entry) >= _ENTRY_HITS and full >= _ENTRY_FULL_HITS:
+                entries.append(tuple(float(t) for t, _ in entry))
+        before = start
+    return tuple(entries)
+
+
+def hushes_before(entries: tuple[tuple[float, ...], ...], punch: np.ndarray) -> tuple[float, ...]:
+    """When the hush before each of `entries` began: at the last strong hit,
+    or with the song."""
+    hits = [t for t, _ in _strong_hits(punch)]
+    return tuple(max((float(t) for t in hits if t < entry[0]), default=0.0) for entry in entries)
+
+
 def analyse_samples_for_lights(samples: np.ndarray) -> SongLights:
     full, kick = onset_envelopes(samples)
     duration = len(samples) / ANALYSIS_RATE
     beats = hits = lull = swell = None
+    entries: tuple[tuple[float, ...], ...] = ()
+    hushes: tuple[float, ...] = ()
     if len(full):
         punch = punch_envelope(samples, len(full))
+        entries = drum_entries(punch)
+        hushes = hushes_before(entries, punch)
         beats = find_beats(samples, full, kick, punch)
         if beats:
             hits = beat_hits(punch, snap_envelope(samples, len(full)), beats)
@@ -255,6 +325,8 @@ def analyse_samples_for_lights(samples: np.ndarray) -> SongLights:
         hits=hits,
         lull=lull,
         swell=swell,
+        entries=entries,
+        hushes=hushes,
     )
 
 

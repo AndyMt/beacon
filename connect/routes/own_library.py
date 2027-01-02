@@ -4,7 +4,8 @@
   GET  /own-library/setup         whether a setup code waits (first start, reset)
   POST /own-library/setup[/folders|/reset]
                                   the setup itself, with the code from the log
-  POST /own-library/duplicates/{id}/resolve, GET /own-library/duplicates
+  POST /own-library/duplicates/{id}/resolve, POST /own-library/duplicates/keep,
+  GET  /own-library/duplicates
                                   passed on, and the plays of resolved
                                   duplicates carried to the kept copy
   POST /own-library/move-in[/check], GET /own-library/move-in/state
@@ -35,6 +36,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from core import (
+    allowed_servers,
     linked_servers,
     login_access,
     media_gate,
@@ -45,13 +47,13 @@ from core import (
 )
 from core.auth import require_token
 from core.party import RateLimiter
-from core.session import SessionState, require_authenticated_session
+from core.session import SessionState, get_session, require_authenticated_session
 from core.trusted_proxies import client_ip
 from media import http_client, login_target
 from media.base import UnknownServer, linked_client
 from media.login_errors import (
-    REASON_RATE_LIMITED,
     REASON_REJECTED,
+    REASON_TOO_MANY_TRIES,
     REASON_UNEXPECTED_RESPONSE,
     LoginFailed,
     json_answer,
@@ -166,7 +168,7 @@ def _sign_in(address: str, req: SignInRequest, client: str) -> dict:
         logger.warning(
             f"[own-library] sign-in refused, too many tries: {req.username} from {client}"
         )
-        raise LoginFailed(REASON_RATE_LIMITED, "Beacon")
+        raise LoginFailed(REASON_TOO_MANY_TRIES, "Beacon")
     try:
         response = http_client.post(
             f"{address}/library/v1/sign-in",
@@ -185,7 +187,7 @@ def _sign_in(address: str, req: SignInRequest, client: str) -> dict:
     # A library elsewhere (a desktop app signing in from afar) limits
     # wrong passwords from outside itself.
     if response.status_code == 429:
-        raise LoginFailed(REASON_RATE_LIMITED, "Beacon's library")
+        raise LoginFailed(REASON_TOO_MANY_TRIES, "Beacon's library")
     if response.status_code != 200:
         raise LoginFailed(REASON_UNEXPECTED_RESPONSE, f"HTTP {response.status_code}")
     # A login page in front of a library elsewhere answers 200 too.
@@ -203,7 +205,9 @@ def _sign_in(address: str, req: SignInRequest, client: str) -> dict:
 
 
 @router.post("/sign-in")
-async def sign_in(req: SignInRequest, request: Request):
+async def sign_in(
+    req: SignInRequest, request: Request, session: SessionState = Depends(get_session)
+):
     """404 not_own_library for any other server: the login then goes on as
     it always has. Otherwise the library's answer, the generated password
     in it, and the key to the access if one was needed."""
@@ -211,6 +215,9 @@ async def sign_in(req: SignInRequest, request: Request):
         raise HTTPException(
             status_code=403, detail="This deployment does not allow an access of one's own"
         )
+    # Signed in already, this is another server to link.
+    if not session.authenticated:
+        await asyncio.to_thread(allowed_servers.check, "subsonic", req.url)
     address = _sign_in_address(req)
     peer = request.client.host if request.client else ""
     client = client_ip(peer, request.headers.get("x-forwarded-for"))
@@ -312,10 +319,15 @@ async def resolve_duplicates(
 ):
     """Passed on like the rest; then the plays connect keeps of the moved
     copies become plays of the kept one."""
-    try:
-        return await own_library_api(f"duplicates/{group_id}/resolve", request, session)
-    finally:
-        await _carry_plays(session)
+    return await _decided(f"duplicates/{group_id}/resolve", request, session)
+
+
+@router.post("/duplicates/keep")
+async def keep_one_of(
+    request: Request, session: SessionState = Depends(require_authenticated_session)
+):
+    """One of two songs is kept that no search found: carried the same way."""
+    return await _decided("duplicates/keep", request, session)
 
 
 @router.post("/missing/{song_id}/successor")
@@ -324,10 +336,7 @@ async def take_over_missing(
 ):
     """A missing song's history handed to a new file: kept by the library
     as a resolved duplicate is, so its plays here are carried the same way."""
-    try:
-        return await own_library_api(f"missing/{song_id}/successor", request, session)
-    finally:
-        await _carry_plays(session)
+    return await _decided(f"missing/{song_id}/successor", request, session)
 
 
 @router.get("/duplicates")
@@ -338,6 +347,25 @@ async def list_duplicates(
     (connect stopped, or the library's answer was lost)."""
     await _carry_plays(session)
     return await own_library_api("duplicates", request, session)
+
+
+async def _decided(path: str, request: Request, session: SessionState):
+    """Passes a decision on, and carries its plays once it is over, however it
+    ended: not while the library says that it waits or is still at it, which
+    is asked every second."""
+    pending = False
+    try:
+        answer = await own_library_api(path, request, session)
+        pending = answer.status_code == 200 and _is_pending(answer.body)
+        return answer
+    finally:
+        if not pending:
+            await _carry_plays(session)
+
+
+def _is_pending(body: bytes) -> bool:
+    answer = json.loads(body)
+    return isinstance(answer, dict) and "pending" in answer
 
 
 async def _carry_plays(session: SessionState) -> None:
@@ -595,6 +623,15 @@ async def move_in_state(session: SessionState = Depends(require_authenticated_se
     return _job_answer(_jobs.get(session.session_id))
 
 
+def _seconds_for(request: Request, path: str) -> float:
+    """Reading or planning tags opens every file of an album, which takes
+    its time over a network share. As long as nginx waits (ng.conf.template);
+    what can take longer still is answered in parts (library's patient.go),
+    which is every call that has a name."""
+    tagging = request.method == "POST" and path.startswith("tagging/")
+    return 300 if tagging or "call" in request.query_params else 15
+
+
 @router.api_route("/{path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
 async def own_library_api(
     path: str, request: Request, session: SessionState = Depends(require_authenticated_session)
@@ -607,7 +644,12 @@ async def own_library_api(
         raise HTTPException(status_code=413, detail="too_large")
     try:
         response = await asyncio.to_thread(
-            media.own_library_request, request.method, path, body, dict(request.query_params)
+            media.own_library_request,
+            request.method,
+            path,
+            body,
+            dict(request.query_params),
+            _seconds_for(request, path),
         )
     except Exception as e:
         logger.warning(f"[own-library] {request.method} /{path} failed: {e}")

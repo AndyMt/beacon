@@ -3,6 +3,17 @@ import { defineConfig } from 'vitest/config';
 import vue from '@vitejs/plugin-vue';
 import { milkdropPresets } from './vite.milkdrop-presets.ts';
 
+const NO_STYLES = '\0no-styles.js';
+
+const withoutStyles = {
+    name: 'without-styles',
+    resolveId: {
+        order: 'pre' as const,
+        handler: (id: string) => (id.endsWith('.css') ? NO_STYLES : undefined),
+    },
+    load: (id: string) => (id === NO_STYLES ? 'export default ""' : undefined),
+};
+
 // Renderer-only for now (src/main and src/preload are thin Electron glue,
 // not worth a second test environment) — mirrors the `@` alias and Vue
 // plugin from electron.vite.config.ts's `renderer` block so components and
@@ -14,9 +25,24 @@ export default defineConfig({
         },
     },
     plugins: [vue(), milkdropPresets()],
+    // Not the one of vitest.browser.config.ts: each would throw the other's
+    // bundled dependencies away, and the browser tests then fail to load files
+    // while theirs are made anew.
+    cacheDir: 'node_modules/.vite-unit',
     test: {
         environment: 'jsdom',
-        include: ['src/renderer/src/**/__tests__/**/*.test.ts'],
+        // Every file still gets a window and modules of its own, but the
+        // process stays, so jsdom is loaded once in each instead of once per
+        // file. What a file leaves behind in memory is only gone with its
+        // process: past the limit a new one takes over. Without one 16 of
+        // them grew to 19 GB, with it to 10.
+        pool: 'vmForks',
+        vmMemoryLimit: '600MB',
+        // A file's first mount of a whole page takes 1.4 s alone and has gone
+        // past the default 5 s in the pre-push hook, with pytest and go beside
+        // it. This is only to stop a test that hangs.
+        testTimeout: 20_000,
+        include: ['src/renderer/src/**/__tests__/**/*.test.ts', 'scripts/__tests__/*.test.ts'],
         // *.browser.test.ts (see vitest.browser.config.ts) needs a real
         // browser — CSS layout jsdom doesn't compute (container queries,
         // clamp(), the flip-card's 3D transform), or an IndexedDB it
@@ -62,7 +88,21 @@ export default defineConfig({
             // with "Unknown file extension .css" the moment a component test
             // mounts real Vuetify components (v-btn, v-slider, ...) instead
             // of stubbing them.
-            deps: { inline: [/vuetify/] },
+            // @pinia/testing has to find the pinia the stores use, not one that
+            // Node loads for it.
+            deps: { inline: [/vuetify/, /@pinia\/testing/] },
+        },
+        // Nearly half the files import all of Vuetify, hundreds of modules each
+        // time. Bundled once (into the cacheDir above) that is three. Their
+        // stylesheets are left out, as vitest empties them anyway.
+        deps: {
+            optimizer: {
+                client: {
+                    enabled: true,
+                    include: ['vuetify', 'vuetify/components', 'vuetify/directives'],
+                    rolldownOptions: { plugins: [withoutStyles] },
+                },
+            },
         },
     },
 });

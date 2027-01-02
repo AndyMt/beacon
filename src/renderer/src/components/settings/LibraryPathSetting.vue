@@ -1,0 +1,318 @@
+<template>
+  <div class="setting library-path">
+    <h3 v-if="named" class="text-body-large">{{ libraries[0]!.name }}</h3>
+    <segmented-control
+      v-model="choice"
+      :options="choices"
+      :label="$t('settings.paths.templates')"
+    />
+
+    <div v-if="custom" class="library-path__custom">
+      <v-text-field
+        ref="field"
+        v-model="pattern"
+        :label="$t('settings.paths.pattern')"
+        :error-messages="problem"
+        variant="solo-filled"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        maxlength="500"
+        hide-details="auto"
+        class="library-path__field"
+        @keyup.enter="save"
+      />
+      <div class="library-path__names" role="group" :aria-label="$t('settings.paths.insert')">
+        <v-chip
+          v-for="name in PATTERN_NAMES"
+          :key="name"
+          size="small"
+          variant="tonal"
+          :title="`{${name}}`"
+          @click="insert(name)"
+        >
+          {{ $t(`settings.paths.names.${name}`) }}
+          <span v-if="values[name]" class="library-path__value">{{ values[name] }}</span>
+        </v-chip>
+      </div>
+      <p class="setting__hint">{{ $t('settings.paths.syntax', SYNTAX) }}</p>
+    </div>
+    <p v-else-if="problem" class="text-body-small text-error" role="alert">{{ problem }}</p>
+
+    <div v-if="shown.length" class="library-path__preview" aria-live="polite">
+      <span class="eyebrow-label">{{ $t('settings.paths.example') }}</span>
+      <path-example-tree :paths="shown" />
+    </div>
+
+    <div class="library-path__actions">
+      <v-btn
+        v-if="changed"
+        color="primary"
+        variant="flat"
+        rounded="pill"
+        :loading="saving"
+        :disabled="!!problem || !pattern.trim()"
+        @click="save"
+      >
+        {{ $t('common.save') }}
+      </v-btn>
+      <v-btn v-if="changed" variant="text" rounded="pill" :disabled="saving" @click="cancel">
+        {{ $t('common.cancel') }}
+      </v-btn>
+      <v-btn
+        v-else
+        class="library-path__rename"
+        variant="text"
+        size="small"
+        append-icon="mdi-arrow-right"
+        :to="{ name: 'tools', params: { tool: 'tags' } }"
+      >
+        {{ $t('settings.paths.rename') }}
+      </v-btn>
+    </div>
+  </div>
+</template>
+
+<script lang="ts">
+import type { PropType } from 'vue'
+import {
+  PATTERN_NAMES,
+  PATTERN_TEMPLATES,
+  pathExamples,
+  patternProblem,
+  type PathExamples,
+} from '@/services/connect/filePaths'
+import { updateLibrary, type OwnLibrary } from '@/services/connect/ownLibrary'
+import { describeTagError } from '@/services/connect/tagging'
+import SegmentedControl, { type SegmentedOption } from '@/components/SegmentedControl.vue'
+import PathExampleTree from './PathExampleTree.vue'
+
+/** Handed to the text rather than written in it: vue-i18n reads braces and
+ * bars in a message as its own. */
+const SYNTAX = { optional: '[ ({year})]', first: '{mainartist|artist}' }
+
+type Template = (typeof PATTERN_TEMPLATES)[number]
+
+const templateOf = (pattern: string): Template | undefined =>
+  PATTERN_TEMPLATES.find((template) => template.pattern === pattern)
+
+const TEMPLATE_ICONS: Record<Template['key'], string> = {
+  year: 'mdi-calendar-blank-outline',
+  plain: 'mdi-album',
+  discs: 'mdi-folder-multiple-outline',
+}
+
+/** How long typing rests before the examples are asked for. */
+const EXAMPLE_DELAY_MS = 250
+
+/** How the files of a library, or of several alike, are named, with what
+ * that makes of a few well-known songs. Files named otherwise are renamed on the Tools page. */
+export default {
+  name: 'LibraryPathSetting',
+  components: { PathExampleTree, SegmentedControl },
+  props: {
+    libraries: { type: Array as PropType<OwnLibrary[]>, required: true },
+    /** Say which library it is: there are several. */
+    named: { type: Boolean, default: false },
+  },
+  emits: {
+    /** One of them; several come one by one. */
+    saved: (library: OwnLibrary) => !!library,
+    cancel: () => true,
+  },
+  data() {
+    const pattern = this.libraries[0]?.pattern ?? ''
+    return {
+      SYNTAX,
+      PATTERN_NAMES,
+      PATTERN_TEMPLATES,
+      pattern,
+      /** The pattern is typed rather than one of the templates. */
+      custom: !templateOf(pattern),
+      /** What each template makes of the example songs, by its key. */
+      templateExamples: {} as Record<string, string[]>,
+      examples: [] as string[],
+      /** What each value is for them, on its chip. */
+      values: {} as PathExamples['values'],
+      problem: '',
+      saving: false,
+      timer: null as ReturnType<typeof setTimeout> | null,
+      // Only the answer to what was typed last is shown.
+      asked: 0,
+    }
+  },
+  computed: {
+    choice: {
+      get(): string {
+        return (this.custom ? undefined : templateOf(this.pattern)?.key) ?? 'custom'
+      },
+      set(key: string) {
+        const template = PATTERN_TEMPLATES.find((one) => one.key === key)
+        this.custom = !template
+        // A path of one's own starts from what was chosen before.
+        if (template) this.pattern = template.pattern
+      },
+    },
+    choices(): SegmentedOption[] {
+      return [
+        ...PATTERN_TEMPLATES.map(({ key }) => ({
+          value: key,
+          title: this.$t(`settings.paths.template.${key}`),
+          icon: TEMPLATE_ICONS[key],
+        })),
+        {
+          value: 'custom',
+          title: this.$t('settings.paths.template.custom'),
+          icon: 'mdi-pencil-outline',
+        },
+      ]
+    },
+    /** A template's are there already, so changing between them shows no
+     * paths of the one before. */
+    shown(): string[] {
+      return (this.custom ? undefined : this.templateExamples[this.choice]) ?? this.examples
+    },
+    /** Those that name their files otherwise until now. */
+    outdated(): OwnLibrary[] {
+      return this.libraries.filter(({ pattern }) => pattern !== this.pattern.trim())
+    },
+    changed(): boolean {
+      return this.outdated.length > 0
+    },
+  },
+  watch: {
+    pattern() {
+      if (this.timer !== null) clearTimeout(this.timer)
+      this.timer = setTimeout(() => void this.show(), EXAMPLE_DELAY_MS)
+    },
+    // Not while saving: the first of several is there before the others.
+    'libraries.0.pattern'() {
+      if (!this.saving) this.reset()
+    },
+  },
+  created() {
+    void this.show()
+    void this.showTemplates()
+  },
+  beforeUnmount() {
+    if (this.timer !== null) clearTimeout(this.timer)
+  },
+  methods: {
+    async showTemplates(): Promise<void> {
+      await Promise.all(
+        PATTERN_TEMPLATES.map(async ({ key, pattern }) => {
+          try {
+            this.templateExamples[key] = (await pathExamples(pattern)).examples
+          } catch {
+            // Its name says enough, and show() tells what is wrong.
+          }
+        }),
+      )
+    },
+    async show(): Promise<void> {
+      const asked = ++this.asked
+      if (!this.pattern.trim()) {
+        this.examples = []
+        this.problem = this.$t('settings.paths.problem.empty')
+        return
+      }
+      try {
+        const { examples, values } = await pathExamples(this.pattern.trim())
+        if (asked !== this.asked) return
+        this.examples = examples
+        this.values = values
+        this.problem = ''
+      } catch (error) {
+        if (asked !== this.asked) return
+        // The last examples stay: half a word typed is no reason to jump.
+        this.problem = this.problemOf(error)
+      }
+    },
+    problemOf(error: unknown): string {
+      const wrong = patternProblem(error)
+      return wrong
+        ? this.$t(`settings.paths.problem.${wrong.key}`, { about: wrong.about })
+        : describeTagError(error, this.$t)
+    },
+    /** Where the cursor is, or at the end. */
+    async insert(name: string): Promise<void> {
+      const input = (this.$refs.field as { $el: HTMLElement }).$el.querySelector('input')
+      const from = input?.selectionStart ?? this.pattern.length
+      const to = input?.selectionEnd ?? from
+      const text = `{${name}}`
+      this.pattern = this.pattern.slice(0, from) + text + this.pattern.slice(to)
+      await this.$nextTick()
+      input?.focus()
+      input?.setSelectionRange(from + text.length, from + text.length)
+    },
+    reset(): void {
+      this.pattern = this.libraries[0]?.pattern ?? ''
+      this.custom = !templateOf(this.pattern)
+    },
+    cancel(): void {
+      this.reset()
+      this.$emit('cancel')
+    },
+    async save(): Promise<void> {
+      if (!this.changed || this.saving || !this.pattern.trim()) return
+      this.saving = true
+      try {
+        const pattern = this.pattern.trim()
+        for (const { id } of this.outdated) {
+          this.$emit('saved', await updateLibrary(id, { pattern }))
+        }
+      } catch (error) {
+        this.problem = this.problemOf(error)
+      } finally {
+        this.saving = false
+      }
+    },
+  },
+}
+</script>
+
+<style scoped>
+.library-path {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.library-path__field :deep(input) {
+  font-family: ui-monospace, 'Cascadia Mono', 'Segoe UI Mono', Menlo, monospace;
+  font-size: 0.8125rem;
+}
+
+.library-path__custom {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.library-path__names,
+.library-path__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.library-path__value {
+  margin-inline-start: 6px;
+  opacity: 0.6;
+}
+
+/* Its text, not its padding, in line with what is above. */
+.library-path__rename {
+  margin-inline-start: -10px;
+}
+
+.library-path__preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--beacon-hairline);
+  border-radius: 12px;
+  background: rgba(var(--v-theme-on-surface), 0.03);
+}
+</style>

@@ -231,7 +231,62 @@ async def apply_position_offset(session: SessionState, target, generation: int) 
             f"{offset:.2f}s (device {device_pos:.2f}s vs. wall {wall_elapsed:.2f}s)"
         )
         await session.event_bus.broadcast(build_status_dict(session))
+        if candidate.POSITION_STEP:
+            await _calibrate_on_a_step(session, candidate, generation)
         return
+
+
+# Asked this often in a row, a speaker is caught turning to its next second:
+# five seconds or so, which leaves it time to start.
+_STEP_READINGS = 60
+_STEP_READING_PAUSE = 0.05
+# Two readings further apart than this say too little about when it turned.
+_STEP_MAX_GAP = 0.5
+
+
+async def _calibrate_on_a_step(session: SessionState, candidate, generation: int) -> None:
+    """Calibrate once more, at the moment the device's position moves on.
+
+    "0:03" is anything up to 3.99s. Taken as 3.0 it put the display, and the
+    lyrics with it, up to a second behind the sound, by another amount after
+    every start, seek and pause - and below POSITION_RESYNC_THRESHOLD, so it
+    stayed for the whole song. Just as it turns to 0:04 it is exact."""
+    st = session.state
+    last: tuple[float, float] | None = None
+    for _ in range(_STEP_READINGS):
+        await asyncio.sleep(_STEP_READING_PAUSE)
+        asked = time.time()
+        try:
+            device_pos = await candidate.get_position()
+        except Exception as e:
+            logger.debug(f"[lyrics-sync] {candidate.target}: position read failed: {e}")
+            device_pos = None
+        answered = time.time()
+        if (
+            st.clock.play_generation != generation
+            or not st.is_streaming
+            or st.clock.is_paused
+            or not is_still_targeted(st.active_delivery, candidate)
+        ):
+            return
+        if device_pos is None:
+            last = None
+            continue
+        if (
+            last is not None
+            and device_pos - last[0] == candidate.POSITION_STEP
+            and answered - last[1] <= _STEP_MAX_GAP
+        ):
+            turned = (last[1] + answered) / 2
+            follow_the_connection_played(st, candidate, generation)
+            offset = st.clock.calibrate(device_pos + answered - turned)
+            logger.debug(
+                f"[lyrics-sync] {candidate.target}: position_offset={offset:.2f}s, "
+                f"measured as it turned to {device_pos:.0f}s"
+            )
+            await session.event_bus.broadcast(build_status_dict(session))
+            return
+        last = (device_pos, asked)
 
 
 # How often to re-check the device's own reported position against our
@@ -259,6 +314,35 @@ async def _foreign_uri(session: SessionState, candidate) -> str | None:
     if uri is None or is_this_sessions_stream(session, uri):
         return None
     return uri
+
+
+async def _has_stopped(candidate) -> bool:
+    try:
+        return await candidate.has_stopped()
+    except Exception as e:
+        logger.debug(f"[position-resync] {candidate.target}: has_stopped() failed: {e}")
+        return False
+
+
+def _note_stopped(
+    st: AppState, candidate, generation: int, last_reading: tuple[int, float, float, str] | None
+) -> None:
+    """The device stopped without being asked. Whether playback is over is for
+    core/stream_disconnect.py to say, once its connection is gone too; the 0:00
+    it reports must not move the clock, or a resume starts the whole stream
+    over. Kept is where it was last seen playing."""
+    if st.stopped_at is not None and st.stopped_at[0] == generation:
+        return
+    position = st.clock.elapsed()
+    if last_reading and last_reading[0] == generation and last_reading[3] == candidate.target:
+        position = st.clock.track_start_position + last_reading[2]
+    # With several speakers the others may well play on.
+    if len(getattr(st.active_delivery, "deliveries", [candidate])) == 1:
+        st.stopped_at = (generation, position)
+    logger.warning(
+        f"[position-resync] {candidate.target}: the device has stopped by itself, "
+        f"last seen playing at {position:.1f}s | {_describe_open_streams(st)}"
+    )
 
 
 def follow_the_connection_played(st: AppState, candidate, generation: int) -> None:
@@ -368,6 +452,7 @@ async def resync_position_once(session: SessionState, candidate, generation: int
             f"is_streaming={st.is_streaming})"
         )
         return
+    last_reading = st.device_reading
     st.device_reading = (generation, time.time(), device_pos, candidate.target)
     if _position_frozen(st, candidate, generation, device_pos):
         logger.debug(
@@ -424,6 +509,9 @@ async def resync_position_once(session: SessionState, candidate, generation: int
         )
         return
 
+    # Cut off to a whole second, it is on average half of one further on.
+    # Without this, the cut alone could look like a change worth following.
+    device_pos += candidate.POSITION_STEP / 2
     delta = device_pos - wall_elapsed
     # How far *this* measurement would move position_offset from what's
     # already applied — see POSITION_RESYNC_THRESHOLD's own comment for why
@@ -441,9 +529,11 @@ async def resync_position_once(session: SessionState, candidate, generation: int
 
     # A jump this size can also mean somebody else - another app, another
     # Beacon - put something on the speaker, whose position says nothing
-    # about ours. Asked only now, since it costs a second device round trip.
+    # about ours, or that the speaker has stopped. Asked only now, since it
+    # costs more device round trips.
     if st.radio_info is None:
         foreign = await _foreign_uri(session, candidate)
+        stopped = foreign is None and await _has_stopped(candidate)
         # The same races as after get_position() above.
         if (
             st.clock.play_generation != generation
@@ -457,6 +547,9 @@ async def resync_position_once(session: SessionState, candidate, generation: int
                 f"wall={wall_elapsed:.2f}s, but it plays {foreign[:80]!r}, not this "
                 "session's stream — leaving the clock alone"
             )
+            return
+        if stopped:
+            _note_stopped(st, candidate, generation, last_reading)
             return
         # The device has played on during that round trip, by as much as the
         # clock has.

@@ -64,6 +64,7 @@ from .transition_planner import (
     as_crossfade,
     crossfade_from,
     ease_from,
+    plan_pick,
     plan_transition,
     rate_at,
     song_seconds,
@@ -98,6 +99,14 @@ _ANALYSE_SECONDS = 60.0
 # How long the lyrics lookup for where the singing starts may take; the
 # plan goes ahead without it after that.
 _VOCALS_TIMEOUT_SECONDS = 10.0
+# The same for a beatmix with a song picked by hand, analysis and all: the
+# listener is waiting for it.
+_PICK_ANALYSIS_SECONDS = 10.0
+# Well inside that: a lookup that hangs must not cost it the beatmix.
+_PICK_VOCALS_SECONDS = 4.0
+# From the pick to the bass swap of such a beatmix, before it is planned: 12
+# bars at 120 BPM (EASE_BARS and half of the 8 set).
+_USUAL_BEATMIX_WAIT_SECONDS = 24.0
 # Lead kept while rendering waits for a transition's plan (_waits_for_plan).
 # The device gets nothing meanwhile, and a Sonos gives a stream up after 10 s
 # without data: of the 15 s lead (LOOKAHEAD_SECONDS) at most 7 go on waiting.
@@ -169,7 +178,7 @@ def decode_cmd(url: str, start: float, end: float | None = None) -> list[str]:
     An excerpt's fades are the mixer's (_take_float()), not an ffmpeg
     filter's - see pcm_decode_cmd()."""
     duration = None if end is None else end - start
-    return pcm_decode_cmd(url, start, duration, channels=2, rate=SAMPLE_RATE)
+    return pcm_decode_cmd(url, start, duration, channels=2, rate=SAMPLE_RATE, patient=True)
 
 
 class DeckLike(Protocol):
@@ -378,6 +387,8 @@ def _describe_transition(out_item: MixItem, in_item: MixItem, plan: TransitionPl
         "next_song_id": in_item.song_id,
         "next_queue_index": in_item.queue_index,
         "end": round(plan.in_start + plan.overlap, 3),
+        # Stream time the change is heard at, once it is rendered.
+        "at": None,
     }
 
 
@@ -523,6 +534,22 @@ class MixEngine:
         self._plan_task: asyncio.Task | None = None
         self._stretch: _Stretch | None = None
         self._tx: _Transition | None = None
+        # A song picked by hand and not heard yet (fade_to()). Cleared by
+        # whoever follows the listener, once it is.
+        self.picked: MixItem | None = None
+        # Whether it is still to be blended in; the frame it takes over at,
+        # once that is rendered. Not told by the item itself: under
+        # repeat-one the same one comes up again.
+        self._pick_pending = False
+        self._pick_frame: int | None = None
+        # Seconds it fades in over, where it is not mixed in on the beat.
+        self._pick_seconds = 0.0
+        # Seconds self._next is to fade in over as soon as it has audio,
+        # wherever the current song stands.
+        self._fade_now: float | None = None
+        # What such a fade is told with: why it is not a beatmix, if one was
+        # wanted.
+        self._fade_why: dict[str, Any] = {}
         # Marked before start(): a mix set up paused still answers what it
         # would play.
         self.timeline.mark(
@@ -585,6 +612,11 @@ class MixEngine:
         return self.timeline.end_frame is not None
 
     @property
+    def gave_up(self) -> bool:
+        """Ended because one song after the other could not be played."""
+        return self.ended and self._failed_in_a_row >= _MAX_FAILED_IN_A_ROW
+
+    @property
     def end_stream_time(self) -> float | None:
         end = self.timeline.end_frame
         return None if end is None else end / SAMPLE_RATE
@@ -605,7 +637,38 @@ class MixEngine:
         """Whether the song after the one being rendered is settled: it is
         blending in, or the current one is easing into its tempo. A queue
         change no longer reaches it from here on (see queue_changed())."""
-        return self._tx is not None or self._stretch is not None
+        return self._tx is not None or self._stretch is not None or self._pick_pending
+
+    @property
+    def committed_item(self) -> MixItem | None:
+        """The song next_committed speaks of, while the timeline does not
+        hold it yet."""
+        if self._tx is not None:
+            return None if self._tx.swapped else self._tx.incoming.item
+        if self._next is None or not self.next_committed:
+            return None
+        return self._next.item
+
+    def settled(self, stream_time: float) -> list[MixItem]:
+        """The song heard at `stream_time` and every one after it that can no
+        longer change, in the order they play. Not always the queue's next
+        one alone: a song shorter than the lead is rendered whole, and one
+        whose server is away is passed over. With a song picked by hand, from
+        that one on."""
+        frame = round(max(stream_time, 0.0) * SAMPLE_RATE)
+        entry = self.timeline.at(frame)
+        change = entry.entry if entry is not None else None
+        items = []
+        while change is not None and change.payload is not None:
+            items.append(change.payload)
+            frame = max(frame, change.frame)
+            change = self.timeline.next_change(frame)
+        if (coming := self.committed_item) is not None:
+            items.append(coming)
+        if self.picked is not None:
+            ids = [item.song_id for item in items]
+            items = items[ids.index(self.picked.song_id) :] if self.picked.song_id in ids else []
+        return items
 
     def next_locked(self, stream_time: float) -> bool:
         """Whether the song after the one heard at `stream_time` is settled -
@@ -616,11 +679,105 @@ class MixEngine:
         change = self.timeline.next_change(round(max(stream_time, 0.0) * SAMPLE_RATE))
         return change is not None and change.song_id is not None
 
-    def transitions(self) -> list[dict]:
+    def fade_to(
+        self, item: MixItem, seconds: float, stream_time: float, beatmix: bool = False
+    ) -> bool:
+        """Has `item`, picked by hand, fade in over the song playing, at the
+        first point not rendered yet: a lead behind the listener at
+        `stream_time`, since what the speaker holds cannot be taken back.
+        False when this run cannot - the caller starts a new one, which is
+        also how a second pick gets there at once.
+
+        With `beatmix` it is mixed in on the beat where the two allow it,
+        which takes longer: the song playing eases into the new tempo first."""
+        if not self._dsp or self.stopped or self.ended or self.paused:
+            return False
+        if not self.pick_ahead(stream_time):
+            self.picked = None
+        if self._deck is None or self.picked is not None:
+            return False
+        if self.next_locked(stream_time):
+            # A change is on its way already. Fine if it is this very song.
+            coming = self._coming(stream_time)
+            if coming is None or coming.song_id != item.song_id:
+                return False
+            self.picked = coming
+            change = self.timeline.next_change(round(max(stream_time, 0.0) * SAMPLE_RATE))
+            self._pick_pending = change is None
+            self._pick_frame = None if change is None else change.frame
+            return True
+        self._drop_next()
+        self._next = self._open(item, item.start)
+        self._next_state = "done"
+        self.picked = item
+        self._pick_pending, self._pick_frame = True, None
+        self._pick_seconds = seconds
+        self._fade_why = {}
+        if beatmix:
+            self._plan_task = asyncio.create_task(self._plan_pick(self._deck, item))
+        else:
+            self._fade_now = seconds
+        return True
+
+    def pick_ahead(self, stream_time: float) -> bool:
+        """Whether the listener at `stream_time` has the picked song to come."""
+        if self.picked is None:
+            return False
+        if self._pick_pending:
+            return True
+        frame = round(max(stream_time, 0.0) * SAMPLE_RATE)
+        return self._pick_frame is not None and self._pick_frame > frame
+
+    def _song_marked(self, frame: int) -> None:
+        """The next song is in the timeline, from `frame` on."""
+        if self._pick_pending:
+            self._pick_pending, self._pick_frame = False, frame
+
+    def _coming(self, stream_time: float) -> MixItem | None:
+        """The song next_locked() has settled on."""
+        change = self.timeline.next_change(round(max(stream_time, 0.0) * SAMPLE_RATE))
+        if change is not None:
+            return change.payload
+        if self._tx is not None:
+            return None if self._tx.swapped else self._tx.incoming.item
+        return self._next.item if self._next is not None else None
+
+    def pick_starts_in(self, stream_time: float) -> float | None:
+        """Seconds until the picked song takes over, for the listener at
+        `stream_time`; None without one. An estimate until it is rendered."""
+        if self.picked is None:
+            return None
+        at = self.next_due if self._pick_frame is None else self._pick_frame / SAMPLE_RATE
+        return max(at - stream_time, 0.0)
+
+    @property
+    def next_due(self) -> float:
+        """Stream time the song after the one being rendered takes over at,
+        for one that is on its way: from its plan, or while that is still
+        being made, what a beatmix usually takes."""
+        at, plan = self.rendered_time, self._plan
+        if self._tx is not None:
+            return at + max(self._tx.swap_frame - self._tx.frame, 0) / SAMPLE_RATE
+        if self._stretch is not None:
+            left = self._stretch.ease_frames - self._stretch.used
+            return at + left / SAMPLE_RATE + self._stretch.plan.swap_at
+        if self._deck is None or self._next is None:
+            return at
+        if plan is not None:
+            ease = -plan.out_rate[0][0] if plan.out_rate else 0.0
+            ahead = max(plan.stretch_start - self._deck.position, 0.0)
+            return at + ahead + ease + plan.swap_at
+        if self._fade_now is not None:
+            return at + self._fade_now / 2
+        return at + _USUAL_BEATMIX_WAIT_SECONDS
+
+    def transitions(self, stream_time: float | None = None) -> list[dict]:
         """The transitions a listener may still have ahead: the last ones
         carried out and the one planned next, each out of `song_id`. For a
         client to show the change coming before the song's own end, which
-        a crossfade never reaches."""
+        a crossfade never reaches. With the listener's `stream_time`, each
+        says whether it is `passed`: a song that comes round again has the
+        change out of its last time in here too."""
         planned = []
         if (
             self._plan is not None
@@ -629,7 +786,10 @@ class MixEngine:
             and not self.next_committed
         ):
             planned = [_describe_transition(self._plan_out, self._plan_in, self._plan)]
-        return [*self._committed, *planned]
+        told = [*self._committed, *planned]
+        if stream_time is None:
+            return told
+        return [{**t, "passed": t["at"] is not None and t["at"] <= stream_time} for t in told]
 
     # ── Control ──────────────────────────────────────────────────────────
 
@@ -700,6 +860,8 @@ class MixEngine:
             self._next = None
         self._next_state = None
         self._plan = None
+        self._fade_now = None
+        self._pick_pending = False
 
     async def connect(
         self,
@@ -896,6 +1058,7 @@ class MixEngine:
         nxt, self._next = self._next, None
         self._next_state = None
         self._plan = None
+        self._fade_now = None
         self._holding = False
         if nxt is None or self._failed_in_a_row >= _MAX_FAILED_IN_A_ROW:
             if nxt is not None:
@@ -921,6 +1084,7 @@ class MixEngine:
             payload=nxt.item,
             starts=True,
         )
+        self._song_marked(frame)
         logger.info(f"[mix] gapless into {nxt.item.name}")
         self._changed()
         return None
@@ -934,7 +1098,20 @@ class MixEngine:
             if stretch.used >= stretch.ease_frames:
                 self._begin_transition(stretch.plan, written)
             return
+        if self._fade_now is not None:
+            self._begin_fade_now(self._fade_now, written)
+            return
         plan = self._plan
+        if plan is None and self._pick_pending:
+            # Fades in where it can still be heard to, rather than wait for
+            # its analysis past the end of the song.
+            if 0 < deck.item.until <= deck.position + self._pick_seconds + 1.0:
+                if self._plan_task is not None:
+                    self._plan_task.cancel()
+                self._fade_why = {"no_beatmix": "analysis_late"}
+                self._fade_now = self._pick_seconds
+                self._begin_fade_now(self._fade_now, written)
+            return
         if plan is None:
             # The analysis has not answered by the last moment a crossfade
             # can still start: go ahead on the metadata alone.
@@ -982,6 +1159,24 @@ class MixEngine:
             self._begin_stretch(plan)
             if self._stretch is not None and self._stretch.ease_frames > 0:
                 return
+        self._begin_transition(plan, written)
+
+    def _begin_fade_now(self, seconds: float, written: int) -> None:
+        deck, nxt = self._deck, self._next
+        assert deck is not None and nxt is not None
+        if nxt.available == 0 and not nxt.finished:
+            return  # the current song plays on until there is something to fade to
+        settings = replace(self.settings, crossfade_seconds=seconds)
+        # A song of unknown length is taken to go on for long enough.
+        end = deck.item.until if deck.item.until > 0 else deck.position + seconds
+        plan = crossfade_from(settings, deck.position, end, nxt.item.start)
+        if plan is None:
+            return  # too little of it left: the picked song joins at its end
+        plan = replace(plan, **self._fade_why)
+        self._plan = plan
+        self._plan_out, self._plan_in = deck.item, nxt.item
+        self._fade_now = None
+        self._commit(plan)
         self._begin_transition(plan, written)
 
     def _commit(self, plan: TransitionPlan) -> None:
@@ -1127,6 +1322,8 @@ class MixEngine:
                 payload=item,
                 starts=True,
             )
+            self._committed[-1]["at"] = frame / SAMPLE_RATE
+            self._song_marked(frame)
             logger.debug(f"[mix] {self.epoch} → {item.song_id} at {frame / SAMPLE_RATE:.2f}s")
             self._changed()
         if tx.frame >= tx.overlap_frames:
@@ -1328,13 +1525,49 @@ class MixEngine:
             + (f" at {plan.out_start:.1f}s over {plan.overlap:.1f}s" if plan.overlap else "")
         )
 
-    async def _vocals(self, item: MixItem) -> float | None:
+    async def _plan_pick(self, deck: DeckLike, item: MixItem) -> None:
+        """Plans the beatmix fade_to() was asked for - or has the song fade
+        in from wherever the render is by then."""
+        began = deck.position
+        out_region = in_region = in_vocals = None
+        try:
+            out_region, in_region, in_vocals = await asyncio.wait_for(
+                asyncio.gather(
+                    self._analyse_fn(deck.item, began, _ANALYSE_SECONDS),
+                    self._analyse_fn(item, item.start, _ANALYSE_SECONDS),
+                    self._vocals(item, _PICK_VOCALS_SECONDS),
+                ),
+                _PICK_ANALYSIS_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError:
+            logger.info(f"[mix] {self.epoch} analysing {item.name} took too long")
+        except Exception:
+            logger.exception(f"[mix] {self.epoch} analysing the picked song failed")
+        if self.stopped or self._deck is not deck or not self._pick_pending:
+            return
+        plan = plan_pick(self.settings, out_region, in_region, in_vocals, deck.position)
+        if isinstance(plan, TransitionPlan):
+            self._plan = plan
+            self._plan_out, self._plan_in = deck.item, item
+            return
+        self._fade_why = {"no_beatmix": plan}
+        if plan == "tempo_apart" and out_region and in_region:
+            for key, region in (("bpm_out", out_region), ("bpm_in", in_region)):
+                self._fade_why[key] = region.grid.bpm if region.grid else None
+        self._fade_now = self._pick_seconds
+        logger.info(f"[mix] {item.name} fades in without a beatmix: {plan}")
+
+    async def _vocals(
+        self, item: MixItem, timeout: float = _VOCALS_TIMEOUT_SECONDS
+    ) -> float | None:
         """Where `item`'s singing starts, if vocals_fn knows in time - never
         for an excerpt, which starts mid-song."""
         if self._vocals_fn is None or item.start > 0:
             return None
         try:
-            return await asyncio.wait_for(self._vocals_fn(item), _VOCALS_TIMEOUT_SECONDS)
+            return await asyncio.wait_for(self._vocals_fn(item), timeout)
         except asyncio.CancelledError:
             raise
         except Exception as e:

@@ -5,6 +5,17 @@ import type { MixTransition } from '@/services/connect/types'
 import type { RadioStation, Song } from '@/types/library'
 import type { RepeatMode } from '@/services/playback/types'
 
+/** The `deep` for a $subscribe on this store. Pinia's default walks every field
+ * of every queued song on each position tick, several times a second - dropped
+ * frames on an iPad. Two levels see every field of the state and every edit of
+ * a list in it, but not a change inside a song. */
+export const PLAYBACK_WATCH_DEPTH = 2
+
+/** How long a song mixed in by hand takes to be heard: at once, a lead (what
+ * a speaker, phone or WebKit holds already, 15-20 s), or the half to whole
+ * minute a beatmix needs. */
+export type MixInWait = 'now' | 'lead' | 'beatmix'
+
 /** The queue's key positions a song can be sent to - see moveInQueue(). */
 export type QueueMoveTarget = 'next' | 'end'
 
@@ -47,6 +58,9 @@ export interface PlaybackState {
    * it is. From the local mix (followLocalMix()) or, while casting, from
    * connect's status. See lockedNextIndex. */
   mixNextLocked: boolean
+  /** The songs that holds for, in the order they play, or null where the
+   * mix did not say. */
+  mixLockedSongIds: string[] | null
   /** With transitions on: how the songs heard now blend into the next,
    * from the same two places as mixNextLocked. See upcomingTransition. */
   mixTransitions: MixTransition[]
@@ -83,6 +97,11 @@ export interface PlaybackState {
    * bar's live-time label (SeekBar.vue/MobileTransportControls.vue)
    * instead of a frozen or misleading elapsed time. */
   radioBuffering: boolean
+  /** Another song was picked by hand and fades in over this one, which plays
+   * on until then - as currentSong, while the queue already stands at the
+   * picked one (queuedSong). `startsIn`: seconds until it does, null while
+   * connect is still being asked whether it can. */
+  fadingOut: { song: Song; startsIn: number | null } | null
   /** True once local playback has stopped trying to reconnect a dropped
    * station on its own — the end of audioEngine.ts's reconnect ladder (see
    * its onConnectionLost). RadioLiveStatus.vue turns this into the one

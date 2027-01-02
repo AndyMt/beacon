@@ -7,13 +7,14 @@ import { flushPromises, mount } from '@vue/test-utils'
 const qs: Record<string, number> = {}
 const loadPreset = vi.hoisted(() => vi.fn())
 const createVisualizer = vi.hoisted(() => vi.fn())
+const render = vi.hoisted(() => vi.fn())
 
 vi.mock('@/services/milkdrop/butterchurn', () => ({
   butterchurn: {
     createVisualizer: createVisualizer.mockImplementation(() => ({
       renderer: { presetEquationRunner: { mdVSQAfterFrame: qs } },
       loadPreset,
-      render: vi.fn(),
+      render,
       setRendererSize: vi.fn(),
       connectAudio: vi.fn(),
       disconnectAudio: vi.fn(),
@@ -25,7 +26,8 @@ vi.mock('@/services/milkdrop/butterchurn', () => ({
 const slowLoad = vi.hoisted(() => ({ release: () => {} }))
 
 vi.mock('@/services/milkdrop/presets', () => ({
-  isDemandingPreset: () => false,
+  isDemandingPreset: (key: string) => key === 'builtin:demanding',
+  isMadeForLyrics: (key: string) => key === 'builtin:other',
   loadPresetFile: async (key: string) => {
     if (key === 'builtin:slow') {
       await new Promise<void>((resolve) => (slowLoad.release = resolve))
@@ -55,7 +57,7 @@ vi.mock('@/services/milkdrop/presets', () => ({
 const textures = vi.hoisted(() => ({ set: vi.fn() }))
 
 // What the render scale would conclude from the GPU's timings.
-const scaleState = vi.hoisted(() => ({ overloaded: false }))
+const scaleState = vi.hoisted(() => ({ overloaded: false, presetChanged: vi.fn() }))
 
 vi.mock('@/services/milkdrop/resolution', () => ({
   RenderScale: class {
@@ -67,7 +69,8 @@ vi.mock('@/services/milkdrop/resolution', () => ({
     end() {
       return null
     }
-    presetChanged() {
+    presetChanged(...args: unknown[]) {
+      scaleState.presetChanged(...args)
       return null
     }
   },
@@ -134,6 +137,24 @@ describe('MilkdropVisualizer captions', () => {
     expect(label(wrapper)).toBeNull()
   })
 
+  it('hints at the lyrics after the name of a preset made for them, where asked to', async () => {
+    const hinted = async (preset: string, hintAtLyrics: () => boolean) => {
+      const wrapper = await mountPlaying(preset)
+      await wrapper.setProps({ hintAtLyrics })
+      await frames()
+      expect(wrapper.emitted('lyrics-hint')).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(LABEL_MS)
+      const shown = label(wrapper)
+      expect(wrapper.emitted('lyrics-hint') !== undefined).toBe(shown !== null)
+      await vi.advanceTimersByTimeAsync(LABEL_MS)
+      expect(label(wrapper)).toBeNull()
+      return shown !== null
+    }
+    expect(await hinted('builtin:other', () => true)).toBe(true)
+    expect(await hinted('builtin:other', () => false)).toBe(false)
+    expect(await hinted('builtin:beacon-fractal-zoom', () => true)).toBe(false)
+  })
+
   it('shows a new caption as soon as the preset asks for it, once', async () => {
     const wrapper = await mountPlaying()
     await vi.advanceTimersByTimeAsync(LABEL_MS + 100)
@@ -168,6 +189,22 @@ describe('MilkdropVisualizer captions', () => {
     const wrapper = await mountPlaying('builtin:other')
     await frames()
     expect(wrapper.find('.milkdrop__zoom').exists()).toBe(false)
+  })
+
+  it('does not count the time in a hidden window as slow frames', async () => {
+    const callbacks: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+      callbacks.push(callback),
+    )
+    const wrapper = await mountPlaying()
+    render.mockClear()
+    // Once a second while hidden, then back.
+    for (const now of [1000, 1999, 2998, 3018]) callbacks.at(-1)!(now)
+    const elapsed = render.mock.calls.map(([options]) => options.elapsedTime)
+    expect(elapsed).toHaveLength(4)
+    for (const seconds of elapsed.slice(0, 3)) expect(seconds).toBeCloseTo(1 / 60)
+    expect(elapsed[3]).toBeCloseTo(0.02)
+    wrapper.unmount()
   })
 
   it('hands the preset the analysed beat every frame', async () => {
@@ -284,6 +321,17 @@ describe('MilkdropVisualizer on a device that cannot keep up', () => {
     wrapper.unmount()
   })
 
+  it('is no longer starting once it stands still, until it plays on', async () => {
+    const wrapper = await mountPlaying('builtin:other')
+    await wrapper.setProps({ playing: false })
+    await frames()
+    expect(localStorage.getItem(STARTING)).toBeNull()
+    await wrapper.setProps({ playing: true })
+    await frames()
+    expect(localStorage.getItem(STARTING)).toBe('builtin:other')
+    wrapper.unmount()
+  })
+
   it('takes leaving before then for leaving, not for a hang', async () => {
     const wrapper = await mountPlaying('builtin:other')
     wrapper.unmount()
@@ -301,12 +349,41 @@ describe('MilkdropVisualizer on a device that cannot keep up', () => {
     wrapper.unmount()
   })
 
-  it('gives up on the preset the context was lost under', async () => {
+  it('starts a demanding preset at the size it ran at the last time', async () => {
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+    box.mockReturnValue(new DOMRect(0, 0, 800, 600))
+    const first = await mountPlaying('builtin:demanding')
+    expect(scaleState.presetChanged).toHaveBeenLastCalledWith(true, null)
+    await vi.advanceTimersByTimeAsync(2000)
+    first.unmount()
+    // Twice the window each way: the same pixels are half the scale.
+    box.mockReturnValue(new DOMRect(0, 0, 1600, 1200))
+    const second = await mountPlaying('builtin:demanding')
+    expect(scaleState.presetChanged).toHaveBeenLastCalledWith(true, 0.5)
+    second.unmount()
+    box.mockRestore()
+  })
+
+  async function loseContext(afterMs: number): Promise<void> {
     const wrapper = await mountPlaying('builtin:other')
+    await vi.advanceTimersByTimeAsync(afterMs)
     wrapper.get('canvas').element.dispatchEvent(new Event('webglcontextlost'))
     expect(wrapper.emitted('too-heavy')).toEqual([['builtin:other']])
-    expect(JSON.parse(localStorage.getItem(TOO_HEAVY)!)).toEqual(['builtin:other'])
     wrapper.unmount()
+  }
+  const tooHeavy = () => JSON.parse(localStorage.getItem(TOO_HEAVY) ?? '[]')
+
+  it('moves on when the context is lost, and for good the second time', async () => {
+    await loseContext(2000)
+    expect(tooHeavy()).toEqual([])
+    await loseContext(2000)
+    expect(tooHeavy()).toEqual(['builtin:other'])
+  })
+
+  it('forgets a lost context after a good while without trouble', async () => {
+    await loseContext(0)
+    await loseContext(150_000)
+    expect(tooHeavy()).toEqual([])
   })
 })
 
@@ -423,7 +500,9 @@ describe('MilkdropVisualizer coming back', () => {
   })
 
   it('starts afresh when the parked one would need another audio context', async () => {
-    const analyser = (context: object) => () => ({ context }) as unknown as AnalyserNode
+    // A frame may be drawn before the test is over.
+    const analyser = (context: object) => () =>
+      ({ context, fftSize: 1024, getByteTimeDomainData: () => {} }) as unknown as AnalyserNode
     const props = { playing: true, preset: 'builtin:other' }
     const first = mount(MilkdropVisualizer, { props: { ...props, analyser: analyser({}) } })
     await flushPromises()

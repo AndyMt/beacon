@@ -402,6 +402,66 @@ def test_what_plays_in_a_breakdown_moves_the_light():
     assert song.rest_at(10) == (0.0, 0.0)
 
 
+def _punch(hits: dict[float, float], seconds: float = 60) -> np.ndarray:
+    punch = np.zeros(int(seconds * analysis._FPS))
+    for t, strength in hits.items():
+        punch[round((t - analysis._ENVELOPE_OFFSET) * analysis._FPS)] = strength
+    # The drums that go on after it, which the hits are measured against.
+    punch[int(45 * analysis._FPS) :: int(0.5 * analysis._FPS)] = 1.0
+    # A hit takes a few frames to rise and fall.
+    return np.maximum(punch, 0.97 * np.maximum(np.roll(punch, 1), np.roll(punch, -1)))
+
+
+def test_the_drums_coming_in_after_a_hush_are_found_hit_by_hit():
+    # Off any grid, and with two too close together to flash on both.
+    fill = {40.0: 1.0, 40.45: 1.0, 40.6: 1.0, 40.95: 1.0, 41.3: 1.0, 41.7: 1.0}
+    (entry,) = analysis.drum_entries(_punch({30.0: 0.3, **fill}))
+    # An even number of them, so the last one is left out.
+    assert entry == pytest.approx((40.0, 40.45, 40.95, 41.3), abs=0.01)
+
+
+def test_the_hush_before_an_entry_begins_with_the_last_strong_hit():
+    fill = {40.0: 1.0, 40.45: 1.0, 40.95: 1.0, 41.3: 1.0}
+    # A soft one within it does not end it.
+    punch = _punch({20.0: 1.0, 30.0: 0.3, **fill})
+    hushes = analysis.hushes_before(analysis.drum_entries(punch), punch)
+    assert hushes == pytest.approx((20.0,), abs=0.01)
+    punch = _punch(fill)
+    assert analysis.hushes_before(analysis.drum_entries(punch), punch) == (0.0,)
+
+
+def test_a_beat_that_simply_goes_on_after_a_breakdown_counts():
+    # Dave McCullen's Bitch at 2:27: its first kick is not one of the hardest.
+    beat = {40.0: 0.69, 40.42: 1.0, 40.76: 0.8, 41.34: 0.8, 41.8: 1.0, 42.2: 0.7}
+    (entry,) = analysis.drum_entries(_punch(beat))
+    assert entry == pytest.approx((40.0, 40.42, 40.76, 41.34, 41.8, 42.2), abs=0.01)
+
+
+def test_a_breakdown_of_a_few_bars_is_hush_enough():
+    fill = {40.0: 1.0, 40.5: 1.0, 41.0: 1.0, 41.5: 1.0}
+    assert len(analysis.drum_entries(_punch({27.0: 1.0, **fill}))) == 1
+
+
+@pytest.mark.parametrize(
+    "hits",
+    [
+        # Drums shortly before.
+        {30.0: 1.0, 40.0: 1.0, 40.5: 1.0, 41.0: 1.0, 41.5: 1.0},
+        # Too few of them.
+        {40.0: 1.0, 40.5: 1.0},
+        # Soft ones.
+        {40.0: 0.7, 40.5: 0.7, 41.0: 0.7, 41.5: 0.7},
+    ],
+)
+def test_other_drums_are_no_entry(hits):
+    assert analysis.drum_entries(_punch(hits)) == ()
+
+
+def test_silence_has_no_drums_coming_in():
+    assert analysis.drum_entries(np.zeros(5000)) == ()
+    assert analysis.drum_entries(np.zeros(0)) == ()
+
+
 def test_a_breakdown_without_its_bass_is_not_read_as_quiet():
     t = np.arange(40 * ANALYSIS_RATE) / ANALYSIS_RATE
     pad = 0.1 * np.sin(2 * np.pi * 600 * t)
@@ -1036,6 +1096,23 @@ def test_local_playback_paused_or_gone_quiet_does_not(sessions, monkeypatch):
     c.report_local("phone", "song-9", 30.0, True)
     c.forget_local("phone")
     assert c.current_source() is None
+
+
+def test_two_computers_playing_do_not_take_turns(sessions):
+    _paired()
+    c = LightController()
+
+    def followed_after(session_id, playing=True):
+        c.report_local(session_id, f"song-{session_id}", 30.0, playing)
+        return c.current_source().session_id
+
+    assert followed_after("desk") == "desk"
+    assert followed_after("laptop") == "desk"
+    assert followed_after("phone") == "desk"
+    assert followed_after("laptop") == "desk"
+    # Of the two left the phone started last, whoever reported last.
+    assert followed_after("desk", playing=False) == "phone"
+    assert followed_after("laptop") == "phone"
 
 
 def test_local_position_moves_on_between_reports(sessions):
@@ -1979,3 +2056,13 @@ def test_a_failed_search_counts_as_none_found(client, monkeypatch):
 
     monkeypatch.setattr(hue, "discover", discover)
     assert client.get("/lights").json()["found"] == []
+
+
+async def test_a_song_waiting_in_the_import_folder_is_known_to_no_server(monkeypatch):
+    from core import import_songs
+    from lights.controller import _look_up
+
+    monkeypatch.setattr(import_songs, "stream_url", lambda media, id: f"http://library/{id}")
+    session = SessionState("s1")
+    session.media = None  # not asked for a track or a cover
+    assert await _look_up(session, "import:a") == ("http://library/import:a", None, None)

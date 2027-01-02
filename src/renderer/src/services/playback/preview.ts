@@ -36,7 +36,9 @@ export function pickPreviewSongs(
 /** A 30-second preview stands in a preview as a song whose id names where
  * it is from ("deezer:42", "itunes:de:42"); connect reads that and fetches
  * its audio there (connect/core/previews.py). */
-const PREVIEW_ID = /^(deezer|itunes):/
+/** So does a song that waits in the own library's import folder
+ * (services/library/listening.ts). */
+const PREVIEW_ID = /^(deezer|itunes|import):/
 const ITUNES_ID = /^itunes:([a-z]{2}):(\d+)$/
 // Whatever the song's length.
 const EXTERNAL_PREVIEW_SECONDS = 30
@@ -84,9 +86,12 @@ export function previewSong(
 
 /** An artist's top songs as songs a preview can play - empty when there are
  * none with a preview. Looked up by name, so it works for an artist outside
- * the library too. */
-export async function artistPreviewSongs(artist: string): Promise<Song[]> {
-  const tracks = await getArtistPreviews(artist, PREVIEW_SONGS)
+ * the library too; `titles` as for getArtistPreviews(). */
+export async function artistPreviewSongs(
+  artist: string,
+  titles: readonly string[] = [],
+): Promise<Song[]> {
+  const tracks = await getArtistPreviews(artist, PREVIEW_SONGS, titles)
   return tracks
     .filter((track) => track.previewId)
     .map((track) => previewSong(track.previewId, track))

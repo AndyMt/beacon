@@ -7,7 +7,7 @@ import type { Song } from '@/types/library'
 import { sameIds } from '@/services/playback/queueOps'
 import { getLocalMix, mixSong } from '@/services/playback/localMix'
 import { isExternalSong, pickPreviewSongs } from '@/services/playback/preview'
-import { resolveSongs } from './shared'
+import { cancelPendingStart, resolveSongs } from './shared'
 import type { PlaybackContext } from './context'
 
 // Preview requests to connect still on their way - see adoptCastPreview(),
@@ -36,7 +36,8 @@ export const previewActions: PreviewActions & ThisType<PlaybackContext> = {
     // A preview of something else in the middle of one goes back to
     // where the queue was before the first. While casting connect keeps
     // this itself, and its status corrects it (adoptCastPreview()).
-    const resumeAt = this.preview?.resumeAt ?? this.localPosition
+    const resumeAt = this.queuedPosition
+    this.fadingOut = null
     this.leaveRadio()
     this.preview = { songs, picks, index: 0, resumeAt, whole: true }
     await this.playPreviewAt(0)
@@ -47,10 +48,11 @@ export const previewActions: PreviewActions & ThisType<PlaybackContext> = {
    * tracks - as their 30-second previews (previewSong()).
    * Everything else is startPreview()'s: the queue pauses and waits,
    * on this device or the speakers, and the end is silence. There is no
-   * album or playlist to "Play from here" (`whole`). */
+   * album or playlist to "Play from here" (`whole`), only the song. */
   async startTracksPreview(songs: Song[]): Promise<void> {
     if (!songs.length) return
-    const resumeAt = this.preview?.resumeAt ?? this.localPosition
+    const resumeAt = this.queuedPosition
+    this.fadingOut = null
     this.leaveRadio()
     this.preview = { songs, picks: songs.map((_, i) => i), index: 0, resumeAt, whole: false }
     await this.playPreviewAt(0)
@@ -61,6 +63,7 @@ export const previewActions: PreviewActions & ThisType<PlaybackContext> = {
   async playPreviewAt(index: number): Promise<void> {
     const preview = this.preview
     if (!preview) return
+    cancelPendingStart()
     preview.index = index
     this.duration = this.currentSong?.duration ?? 0
     this.localPosition = 0
@@ -102,20 +105,22 @@ export const previewActions: PreviewActions & ThisType<PlaybackContext> = {
 
   /** "Play from here": the album or playlist, from the song previewed
    * now, as an ordinary play from its start - the library's songs of it
-   * only, so not while a missing track's Deezer preview plays. */
+   * only, so not while a missing track's Deezer preview plays. Of tracks
+   * previewed on their own it is just that song. */
   async playFromPreview(): Promise<void> {
     const preview = this.preview
     const current = this.currentSong
     if (!preview || !current || isExternalSong(current)) return
     this.preview = null
-    const songs = preview.songs.filter((song) => !isExternalSong(song))
+    // Tracks previewed on their own are no list to go on with.
+    const songs = preview.whole ? preview.songs.filter((song) => !isExternalSong(song)) : [current]
     await this.playSongList(songs, songs.indexOf(current))
   },
 
   /** Takes up a preview on the speakers from connect's status - one this
    * client started, or another one sharing the session. One from
-   * elsewhere only knows the songs it previews, so "Play from here" has
-   * no album or playlist to play (`whole`). */
+   * elsewhere only knows the songs it previews, so there is no album or
+   * playlist to "Play from here" (`whole`), only the song. */
   async adoptCastPreview(status: ConnectStatus): Promise<void> {
     // A start, a skip or an end of our own is on its way: the tick in
     // hand was built before connect had it.

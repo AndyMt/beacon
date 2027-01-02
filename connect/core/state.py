@@ -207,6 +207,10 @@ class AppState:
         self.stream_requests: deque[dict] = deque(maxlen=48)
         self.recent_streams: deque[StreamConnection] = deque(maxlen=16)
         self.device_reading: tuple[int, float, float, str] | None = None
+        # Where the clock stood when a device was last seen playing before it
+        # stopped by itself, as (play_generation, position) - what an
+        # interruption is resumed from, see core/cast_position.py.
+        self.stopped_at: tuple[int, float] | None = None
         # The first position a device reported for a stream, as
         # (play_generation, target, position, moved since) - see
         # core/cast_position.py's _position_frozen().
@@ -365,19 +369,19 @@ ctx = Context()
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-def stream_url(session_id: str, content_type: str | None = None) -> str:
+def stream_url(stream_key: str, content_type: str | None = None) -> str:
     """Where a device fetches this session's queued track from, on the
     default address: each delivery moves it to the one in its device's own
     network (core/local_address.py's for_device()).
     `content_type` only decides the extension on the end (see
     core/streamer.py's stream_extension()) — pass the same type the device
     is told about, so the URL and the announcement can't disagree."""
-    url = f"http://{get_local_ip()}:{PORT}/stream/{session_id}"
+    url = f"http://{get_local_ip()}:{PORT}/stream/{stream_key}"
     extension = stream_extension(content_type)
     return f"{url}.{extension}" if extension else url
 
 
-def radio_stream_url(session_id: str) -> str:
+def radio_stream_url(stream_key: str) -> str:
     """Where a device fetches a *re-encoded* radio station from.
 
     Plain http on the LAN, like stream_url() above, which is half of why
@@ -388,10 +392,10 @@ def radio_stream_url(session_id: str) -> str:
     come from here as MP3 over http instead — see routes/stream.py's
     radio_stream() and the retry in routes/playback.py that switches to
     it."""
-    return f"http://{get_local_ip()}:{PORT}/stream/radio/{session_id}"
+    return f"http://{get_local_ip()}:{PORT}/stream/radio/{stream_key}"
 
 
-def radio_dispatch_url(session_id: str, radio_info: dict) -> str:
+def radio_dispatch_url(stream_key: str, radio_info: dict) -> str:
     """Where a device should actually connect for `radio_info` — Beacon's
     own relay (core/radio_relay.py) when this station is routed through it
     (the default — see routes/playback.py's PlayUrlRequest.cast_directly),
@@ -417,7 +421,7 @@ def radio_dispatch_url(session_id: str, radio_info: dict) -> str:
     routes/playback.py's /play-url already special-cased this inline rather
     than fixing it here; that call site can now just use this."""
     beacon_hosted = radio_info.get("relayed") or radio_info.get("proxied")
-    return radio_stream_url(session_id) if beacon_hosted else radio_info["url"]
+    return radio_stream_url(stream_key) if beacon_hosted else radio_info["url"]
 
 
 # Track id of routes/debug.py's synthesized test tone — not a real library
@@ -696,7 +700,7 @@ def device_key(delivery: BaseDelivery) -> str:
     return f"{type(delivery).__name__.replace('Delivery', '').lower()}:{delivery.target}"
 
 
-def _deliveries(delivery: BaseDelivery | DeliveryManager | None) -> list[BaseDelivery]:
+def active_deliveries(delivery: BaseDelivery | DeliveryManager | None) -> list[BaseDelivery]:
     if isinstance(delivery, DeliveryManager):
         return list(delivery.deliveries)
     return [delivery] if delivery is not None else []
@@ -727,7 +731,7 @@ def plays_continuous_flac(
     BaseDelivery.CONTINUOUS_FLAC_OK, or FLAC ticked for it. False with
     nothing active: a mix with no device to judge goes out in a format
     everything plays."""
-    deliveries = _deliveries(delivery)
+    deliveries = active_deliveries(delivery)
 
     def takes_it(d: BaseDelivery) -> bool:
         ticked = device_formats(d, formats)
@@ -744,7 +748,7 @@ def conversion_target(
     resolve_output_format()'s `convert_to`: the best format every device
     has ticked. None - the MP3 192 fallback as before - unless one of them
     has a ticked list."""
-    deliveries = _deliveries(delivery)
+    deliveries = active_deliveries(delivery)
     if not any(device_formats(d, formats) for d in deliveries):
         return None
     codecs = frozenset.intersection(*(_codecs_of(d, formats) for d in deliveries))
@@ -773,7 +777,7 @@ def playable_codecs(
     `formats` is what the listener ticked per device (DEVICE_FORMATS above),
     which replaces what that device says about itself.
     """
-    deliveries = _deliveries(delivery)
+    deliveries = active_deliveries(delivery)
     if not deliveries:
         return None
     return frozenset.intersection(*(_codecs_of(d, formats) for d in deliveries))

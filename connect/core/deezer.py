@@ -19,6 +19,7 @@ import logging
 import re
 import time
 import unicodedata
+from collections.abc import Iterable
 from urllib.parse import urlsplit
 
 import httpx
@@ -209,12 +210,77 @@ async def _find_artist(name: str) -> int:
     return artist_id
 
 
-async def get_artist_top(artist: str, limit: int) -> list[dict]:
+# How many artists of one name find_by_titles() looks at, two requests each.
+_NAMESAKES = 5
+_ADDITION = re.compile(r"\s*[(\[{].*$|\s+[-–—]\s+.*$")
+
+
+def bare_titles(titles: Iterable[str]) -> set[str]:
+    """Titles without any addition, a remixer's name too: enough to say whose
+    songs they are, not which recordings."""
+    return {plain(_ADDITION.sub("", title)) for title in titles} - {""}
+
+
+def telling_titles(titles: Iterable[str], artist: str) -> set[str]:
+    """bare_titles() of an artist's own songs and albums, less one called like
+    the artist, which any of that name may have."""
+    return bare_titles(titles) - {plain(artist)}
+
+
+# What find_by_titles() found: the artist page and its previews ask the same,
+# and an answer costs up to eleven requests.
+_FOUND_MAX = 512
+_found: dict[tuple[str, frozenset[str]], dict | None] = {}
+
+
+async def find_by_titles(name: str, titles: Iterable[str]) -> dict | None:
+    """The artist of a name several share who has most of `titles` on Deezer,
+    None when nobody has one. The library's own lookup for pictures decides
+    the same way (library/internal/similar/sources.go)."""
+    ours = telling_titles(titles, name)
+    if not ours:
+        return None
+    asked = (plain(name), frozenset(ours))
+    if asked in _found:
+        return _found[asked]
+    hits = (await _get("/search/artist", q=name, limit=50)).get("data") or []
+    named = [a for a in hits if plain(a.get("name") or "") == plain(name)]
+    named.sort(key=lambda a: a.get("nb_fan") or 0, reverse=True)
+    found, most = None, 0
+    for artist in named[:_NAMESAKES]:
+        theirs: list[str] = []
+        for part in ("albums", "top"):
+            data = await _get(f"/artist/{artist['id']}/{part}", limit=100)
+            theirs += [entry.get("title") or "" for entry in data.get("data") or []]
+        shared = len(ours & bare_titles(theirs))
+        if shared > most:
+            found, most = artist, shared
+    if len(_found) >= _FOUND_MAX:
+        _found.pop(next(iter(_found)))
+    _found[asked] = found
+    return found
+
+
+async def artist_link(name: str, titles: Iterable[str]) -> str | None:
+    """The page of the artist find_by_titles() finds."""
+    artist = await find_by_titles(name, titles)
+    return (artist or {}).get("link") or None
+
+
+async def get_artist_top(artist: str, limit: int, titles: Iterable[str] = ()) -> list[dict]:
     """Each song once: Deezer ranks a song's other versions as tracks of
     their own ("Animals" and "Animals (Radio Edit)"), which title_short has
     already folded to the same title. The better-ranked one stays; twice
-    the limit is asked for so the list still fills up."""
-    artist_id = await _find_artist(artist)
+    the limit is asked for so the list still fills up. `titles` are the
+    artist's own, for a name several share (find_by_titles())."""
+    titles = list(titles)
+    if titles:
+        found = await find_by_titles(artist, titles)
+        if found is None:
+            return []
+        artist_id = found["id"]
+    else:
+        artist_id = await _find_artist(artist)
     data = await _get(f"/artist/{artist_id}/top", limit=_clamp(limit * 2))
     unique, seen = [], set()
     for track in _tracks(data):
@@ -401,7 +467,8 @@ def without_edition(title: str) -> str:
     """The album's name with its edition suffixes taken off."""
     while True:
         match = _EDITION_SUFFIX.search(title)
-        if not match or not _EDITION_WORDS.search(next(g for g in match.groups() if g)):
+        # Empty brackets ("Song ()") hold no words at all.
+        if not match or not _EDITION_WORDS.search(next((g for g in match.groups() if g), "")):
             break
         title = title[: match.start()]
     return title
@@ -410,8 +477,9 @@ def without_edition(title: str) -> str:
 def album_base(title: str) -> str:
     """without_edition(), folded the way plain() folds: "Random Access
     Memories (10th Anniversary Edition)" and "Random Access Memories" are the
-    same album."""
-    return plain(without_edition(title))
+    same album. "÷" is one of nothing else plain() keeps nothing of."""
+    base = without_edition(title)
+    return plain(base) or base.strip().casefold()
 
 
 def pick_album(entries: list, artist: str, title: str) -> dict | None:
@@ -466,11 +534,36 @@ def _album_tracks(data: dict) -> list[dict]:
     return tracks
 
 
+async def search_albums(artist: str, title: str) -> list[dict]:
+    """Deezer's own entries, best hit first."""
+    data = await _get("/search/album", q=f"{artist} {title}", limit=_ALBUM_CANDIDATES)
+    return [entry for entry in data.get("data") or [] if isinstance(entry, dict)]
+
+
+async def search_tracks(artist: str, title: str) -> list[dict]:
+    """Deezer's own entries, best hit first."""
+    data = await _get("/search", q=f"{artist} {title}", limit=_PREVIEW_CANDIDATES)
+    return [entry for entry in data.get("data") or [] if isinstance(entry, dict)]
+
+
+async def get_track(track_id: int) -> dict:
+    """Deezer's own entry, which says more than one in a list."""
+    return await _get(f"/track/{int(track_id)}")
+
+
+async def get_release(album_id: int) -> dict:
+    return await _get(f"/album/{int(album_id)}")
+
+
+async def get_release_tracks(album_id: int) -> list[dict]:
+    data = await _get(f"/album/{int(album_id)}/tracks", limit=_MAX_ALBUM_TRACKS)
+    return [entry for entry in data.get("data") or [] if isinstance(entry, dict)]
+
+
 async def get_album(artist: str, title: str) -> dict | None:
     """The largest Deezer edition of an album and its tracklist:
     {id, title, link, tracks}, or None when Deezer does not carry it."""
-    data = await _get("/search/album", q=f"{artist} {title}", limit=_ALBUM_CANDIDATES)
-    album = pick_album(data.get("data") or [], artist, title)
+    album = pick_album(await search_albums(artist, title), artist, title)
     if not album:
         return None
     title = (album.get("title") or "").strip()

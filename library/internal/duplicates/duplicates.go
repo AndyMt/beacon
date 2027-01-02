@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/mihaitom/beacon/library/internal/ondisk"
 	"github.com/mihaitom/beacon/library/internal/store"
+	"github.com/mihaitom/beacon/library/internal/task"
 )
 
 // The kinds of group, as stored.
@@ -29,6 +31,7 @@ const (
 	KindExact = "exact" // the same file
 	KindAudio = "audio" // the same recording, by its MusicBrainz id
 	KindTags  = "tags"  // the same artist, title and length
+	KindSound = "sound" // the same audio under other names
 )
 
 // Fingerprints compares two songs' audio, for lengths too far apart to
@@ -49,6 +52,7 @@ type candidate struct {
 	version  string
 	remaster bool
 	copy     bool
+	broken   *bool // read when it matters, see isBroken
 }
 
 func newCandidate(c store.DuplicateCandidate) *candidate {
@@ -82,13 +86,14 @@ func (g Group) stored() store.DuplicateGroup {
 // progress is told how far a search is: its phase, and done of total in it.
 type progress func(phase string, done, total int)
 
-// search runs the three passes, each over what the one before left:
+// search runs the four passes, each over what the one before left:
 //
 //  1. exact: the same content (size, then a hash of the whole file),
 //     anywhere in the libraries. Hardlinks of one file are one file.
 //  2. audio: songs sharing a MusicBrainz recording id, of the same length
 //     as the copy kept.
 //  3. tags: the same primary artist and title, of the same length.
+//  4. sound: AcoustID knows them as one, and the fingerprints agree.
 //
 // "The same length" is within 2 s, or any length when the fingerprints
 // show the same recording, or an edit of it (a radio edit, a longer
@@ -141,10 +146,12 @@ func search(ctx context.Context, songs []store.DuplicateCandidate, fp Fingerprin
 
 	// 3. The same tags.
 	var byTags [][]*candidate
+	var unlike []*candidate
 	index = map[string]int{}
 	for _, c := range remaining {
 		key := tagKey(c)
 		if key == "" {
+			unlike = append(unlike, c)
 			continue
 		}
 		i, ok := index[key]
@@ -161,8 +168,46 @@ func search(ctx context.Context, songs []store.DuplicateCandidate, fp Fingerprin
 		}
 		report("compare", i+1, len(byTags))
 		for _, set := range splitByLength(ctx, g, false, fp) {
+			unlike = append(unlike, set[0])
 			if len(set) > 1 {
 				groups = append(groups, Group{Kind: KindTags, Songs: set})
+			}
+		}
+	}
+
+	// 4. The same sound, whatever the tags say.
+	if fp == nil {
+		return groups, nil
+	}
+	var bySound [][]*candidate
+	index = map[string]int{}
+	for _, c := range unlike {
+		if c.Sound == "" {
+			continue
+		}
+		i, ok := index[c.Sound]
+		if !ok {
+			i = len(bySound)
+			index[c.Sound] = i
+			bySound = append(bySound, nil)
+		}
+		bySound[i] = append(bySound[i], c)
+	}
+	bySound = slices.DeleteFunc(bySound, func(g []*candidate) bool { return len(g) < 2 })
+	// AcoustID files two songs under one id now and then, so both are always
+	// compared here, also at the same length. What calls itself another
+	// version stays apart as everywhere.
+	alike := func(c, top *candidate) bool {
+		return c.version == top.version && fp.Match(ctx, c.DuplicateCandidate, top.DuplicateCandidate)
+	}
+	for i, g := range bySound {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		report("compare", i+1, len(bySound))
+		for _, set := range split(g, alike) {
+			if len(set) > 1 {
+				groups = append(groups, Group{Kind: KindSound, Songs: set})
 			}
 		}
 	}
@@ -271,11 +316,17 @@ func keepFirst(top *candidate, cs []*candidate) []*candidate {
 }
 
 // splitByLength splits songs taken for one into sets of the same song and
-// length as each set's best copy, first in it. It goes on over the rest,
-// so with the best copy an outlier (another edit) the duplicates among
-// the others are still found. allowMissing lets a song of no known length
-// join.
+// length. allowMissing lets a song of no known length join.
 func splitByLength(ctx context.Context, songs []*candidate, allowMissing bool, fp Fingerprints) [][]*candidate {
+	return split(songs, func(c, top *candidate) bool {
+		return sameSong(c, top) && sameLength(ctx, c, top, allowMissing, fp)
+	})
+}
+
+// split makes sets of songs that are the same as each set's best copy, first
+// in it. It goes on over the rest, so with the best copy an outlier (another
+// edit) the duplicates among the others are still found.
+func split(songs []*candidate, same func(c, top *candidate) bool) [][]*candidate {
 	pool := slices.Clone(songs)
 	var out [][]*candidate
 	for len(pool) > 0 {
@@ -286,7 +337,7 @@ func splitByLength(ctx context.Context, songs []*candidate, allowMissing bool, f
 			if c == top {
 				continue
 			}
-			if sameSong(c, top) && sameLength(ctx, c, top, allowMissing, fp) {
+			if same(c, top) {
 				set = append(set, c)
 			} else {
 				rest = append(rest, c)
@@ -350,6 +401,8 @@ type Job struct {
 	status    Status
 	cancel    context.CancelFunc
 	resolving bool
+	failed    task.Failures
+	ends      task.Ends
 	// afterMove runs after each file moved; tests only.
 	afterMove func()
 }
@@ -364,6 +417,19 @@ func (j *Job) Status() Status {
 	return j.status
 }
 
+// Tasks is the search under way, and those that failed.
+func (j *Job) Tasks() ([]task.Task, []task.Failure) {
+	st := j.Status()
+	if !st.Running {
+		return nil, j.failed.All()
+	}
+	return []task.Task{{ID: fmt.Sprintf("%s:%d", task.Duplicates, st.Started.UnixNano()), Kind: task.Duplicates, Phase: st.Phase,
+		Done: st.Done, Total: st.Total, Unit: task.Songs, State: task.Running, Can: []string{task.Stop}, Since: st.Started}}, j.failed.All()
+}
+
+// Finished are the times it got through lately.
+func (j *Job) Finished() []task.Finished { return j.ends.Finished() }
+
 // Start begins a search of what scope takes in, in the background; it
 // ends with ctx.
 func (j *Job) Start(ctx context.Context, scope store.DuplicateScope) error {
@@ -376,7 +442,7 @@ func (j *Job) Start(ctx context.Context, scope store.DuplicateScope) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	j.cancel = cancel
-	j.status = Status{Running: true, Groups: j.status.Groups, Started: time.Now()}
+	j.status = Status{Running: true, Phase: "read", Groups: j.status.Groups, Started: time.Now()}
 	j.mu.Unlock()
 	go func() {
 		defer cancel()
@@ -405,9 +471,12 @@ func (j *Job) run(ctx context.Context, scope store.DuplicateScope) {
 		j.log.Info("duplicate search stopped")
 	case err != nil:
 		j.status.Err = err.Error()
+		j.failed.Add(task.Failure{Kind: task.Duplicates, Phase: j.status.Phase, Error: err.Error()})
 		j.log.Error("duplicate search failed", "err", err)
 	default:
 		j.status.Groups = groups
+		// Without a phase: all of them are over.
+		j.ends.Add(task.Finished{Kind: task.Duplicates, Total: j.status.Total, Unit: task.Songs}, j.status.Started)
 		j.log.Info("duplicate search done", "groups", groups)
 	}
 }

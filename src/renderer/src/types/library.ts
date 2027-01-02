@@ -1,10 +1,19 @@
 /** App-level library models — views/stores/components never touch raw Subsonic field names. */
 
+/** One performer of a song, as the server tells them apart. */
+export interface SongCredit {
+  id: string
+  name: string
+}
+
 export interface Song {
   id: string
   title: string
   artist: string
   artistId: string
+  /** Who `artist` names, where the server says so in its lists: what tells
+   * two artists of one name apart. */
+  credits?: readonly SongCredit[]
   album: string
   albumId: string
   duration: number
@@ -12,6 +21,9 @@ export interface Song {
   discNumber: number | null
   year: number | null
   genre: string | null
+  /** Every genre, where `genre` above is only the first. Read both through
+   * genresOf() (services/library/songGenres.ts). */
+  genres?: string[]
   coverArtId: string | null
   starred: boolean
   /** User's own 1–5 star rating, 0 when unrated — distinct from `starred`
@@ -120,6 +132,9 @@ export interface Artist {
   sortName?: string | null
   /** Where the server knows it. */
   musicBrainzId?: string
+  /** A few words on which artist this is ("American singer"), only where
+   * several have the name. In MusicBrainz' own words, so mostly English. */
+  disambiguation?: string
   /** The same artist's ids on further media servers - see
    * services/library/mergeArtists.ts. */
   elsewhere?: string[]
@@ -164,6 +179,6 @@ export interface RadioStation {
   // ever set for a station played straight out of RadioView.vue's discover
   // dialog without being added first (see playBrowsedStation()'s own
   // comment); a saved/library station has no equivalent and relies on
-  // homePageUrl scraping instead (see radioFaviconUrl()'s own docstring).
+  // homePageUrl scraping instead (see connect/routes/radio.py).
   favicon?: string
 }

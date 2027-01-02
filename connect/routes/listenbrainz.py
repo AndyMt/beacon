@@ -1,8 +1,7 @@
-"""routes/listenbrainz.py — GET /listenbrainz/songs
+"""routes/listenbrainz.py — GET /listenbrainz/songs, /playlists, /playlists/{id} and
+/artists
 
-Machine-to-machine (CONNECT_TOKEN), not session-scoped: like
-routes/recommendations.py, nothing here touches
-session.media. The answer is a list of title/artist names (plus display
+Nothing here touches session.media. The answer is a list of title/artist names (plus display
 fields where ListenBrainz knows them) straight from ListenBrainz — finding
 the ones that exist in the library is the renderer's job (see
 core/listenbrainz.py's docstring for why).
@@ -14,14 +13,19 @@ needs.
 
 import logging
 from typing import Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from core import listenbrainz
 from core.auth import require_token
+from core.session import require_authenticated_session
 
 logger = logging.getLogger("connect.listenbrainz")
-router = APIRouter(prefix="/listenbrainz", dependencies=[Depends(require_token)])
+router = APIRouter(
+    prefix="/listenbrainz",
+    dependencies=[Depends(require_token), Depends(require_authenticated_session)],
+)
 
 # The stats ranges ListenBrainz accepts. Validated here rather than passed
 # through so a typo comes back as a 422 naming the alternatives, instead of
@@ -34,12 +38,13 @@ Period = Literal["week", "month", "quarter", "half_yearly", "year", "all_time"]
 # web build's requests blocked before they reached connect.
 @router.get("/songs")
 async def tracks(
-    op: Literal["charts", "genre", "artist", "radio", "mytop", "recommended"],
+    op: Literal["charts", "genre", "artist", "radio", "mytop", "recommended", "playlist"],
     limit: int = Query(default=50, ge=1, le=500),
     artist: str = "",
     tag: str = "",
     username: str = "",
     period: Period = "month",
+    playlist: UUID | None = None,
 ) -> dict:
     try:
         if op == "charts":
@@ -55,6 +60,10 @@ async def tracks(
                 result = await listenbrainz.get_artist_top_recordings(artist, limit)
             else:
                 result = await listenbrainz.get_artist_radio(artist, limit)
+        elif op == "playlist":
+            if not playlist:
+                raise HTTPException(status_code=422, detail="playlist needs a playlist id")
+            result = await listenbrainz.get_playlist_tracks(str(playlist))
         elif op == "mytop":
             if not username:
                 raise HTTPException(status_code=422, detail="mytop needs a ListenBrainz username")
@@ -71,6 +80,30 @@ async def tracks(
         raise HTTPException(status_code=404 if e.not_found else 502, detail=str(e)) from e
 
     return {"tracks": result}
+
+
+@router.get("/playlists")
+async def playlists(q: str = "", username: str = "") -> dict:
+    """The builder's playlist picker: a user's playlists, or a search by name
+    or link."""
+    try:
+        if username.strip():
+            result = await listenbrainz.get_user_playlists(username.strip())
+        else:
+            result = await listenbrainz.search_playlists(q)
+    except listenbrainz.ListenbrainzError as e:
+        raise HTTPException(status_code=404 if e.not_found else 502, detail=str(e)) from e
+    return {"playlists": result}
+
+
+@router.get("/playlists/{playlist}")
+async def playlist_summary(playlist: UUID) -> dict:
+    """{trackCount, coverArtUrls, artists} of one playlist, which the lists
+    above come without."""
+    try:
+        return await listenbrainz.get_playlist_summary(str(playlist))
+    except listenbrainz.ListenbrainzError as e:
+        raise HTTPException(status_code=404 if e.not_found else 502, detail=str(e)) from e
 
 
 @router.get("/artists")

@@ -20,6 +20,8 @@ import {
   hostNowPlayingSource,
   toNowPlayingSong,
   type HostNowPlayingApi,
+  moveLyricsIntoPicture,
+  moveLyricsOutOfPicture,
 } from '@/components/now-playing/hostSource'
 import NowPlayingPresentation from '@/components/now-playing/NowPlayingPresentation.vue'
 import type { NextUpTransition, NowPlayingPanel } from '@/components/now-playing/source'
@@ -177,6 +179,7 @@ let titleLogSearchTimer: ReturnType<typeof setTimeout> | undefined
 export default {
   name: 'NowPlayingView',
   components: { NowPlayingPresentation },
+  emits: ['song-menu'],
   props: {
     // Set by MobileNowPlayingView.vue — which of the two stage components
     // renders, the view's own height, and the toolbar's compact layout all
@@ -229,6 +232,8 @@ export default {
       // Every background Fanart.tv has for the current artist, the shown
       // one among them - what the toolbar's cycle button steps through.
       artistBackgrounds: [] as string[],
+      // Undefined while it is being looked up.
+      artistLogo: null as string | null | undefined,
       // The artist background's own dominant colour, extracted for the
       // visualizer bars only - see visualizerColor.
       artistColor: null as string | null,
@@ -305,6 +310,9 @@ export default {
     autoplayAvailable(): boolean {
       return this.authStore.capabilities.songRadio
     },
+    songMenuAvailable(): boolean {
+      return this.playbackStore.currentSongInLibrary
+    },
     favoriteAvailable(): boolean {
       return this.authStore.capabilities.favorites && this.playbackStore.currentSongInLibrary
     },
@@ -331,6 +339,9 @@ export default {
     currentArtist(): string {
       return this.currentSong?.artist ?? ''
     },
+    currentArtistMbid(): string | undefined {
+      return useLibraryStore().namesakeMbid(this.currentSong?.artistId)
+    },
     fanartEnabled(): boolean {
       return useFanartStore().enabled
     },
@@ -344,6 +355,7 @@ export default {
     nextSong(): Song | null {
       const playback = this.playbackStore
       if (playback.radioStation || playback.repeatMode === 'one') return null
+      if (playback.fadingOut) return playback.queuedSong // picked, about to fade in
       const index = playback.nextIndex(1)
       return index === null ? null : (playback.queue[index] ?? null)
     },
@@ -540,6 +552,12 @@ export default {
     milkdropBeatSongId(): string | null {
       if (!this.milkdropActive || this.playbackStore.radioStation) return null
       return this.currentSong?.id ?? null
+    },
+    milkdropLogo(): string | null | undefined {
+      return this.artistLogo
+    },
+    milkdropNextLogo(): string | null {
+      return Object.values(this.preloadedArt)[0]?.logo ?? null
     },
     milkdropCoverArtId(): string | null {
       return this.currentSong?.coverArtId ?? null
@@ -864,7 +882,9 @@ export default {
       this.hideArtwork = !this.hideArtwork
     },
     toggleMilkdrop(): void {
+      if (this.milkdropEnabled) moveLyricsOutOfPicture(this)
       this.milkdropEnabled = !this.milkdropEnabled
+      if (this.milkdropEnabled) moveLyricsIntoPicture(this)
     },
     /** Another preset from the pool, at random - of those this device
      * can draw. */
@@ -900,6 +920,10 @@ export default {
     },
     toggleAutoplay(): void {
       this.playbackStore.setAutoplayEnabled(!this.autoplayStore.enabled)
+    },
+    /** The shell around this view has the menu, see MobileNowPlayingView. */
+    openSongMenu(): void {
+      this.$emit('song-menu')
     },
     toggleFavorite(): void {
       const song = this.currentSong
@@ -950,6 +974,9 @@ export default {
       const playback = this.playbackStore
       return this.milkdropBeats.at(performance.now(), playback.localPosition, playback.isPlaying)
     },
+    milkdropBeatsBetween(from: number, to: number): number[] {
+      return this.milkdropBeats.between(from, to)
+    },
     /** What VisualizerBars reads every frame. */
     visualizerSample(): number[] | null {
       return this.visualizerMode === 'local'
@@ -991,6 +1018,7 @@ export default {
         delete this.preloadedArt[artist]
         this.artistBackground = preloaded?.background ?? null
         this.artistBackgrounds = preloaded?.backgrounds ?? []
+        this.artistLogo = preloaded?.logo ?? null
         this.backgroundArtist = artist
         this.artistColor = null
         if (this.artistBackground) {
@@ -1008,17 +1036,22 @@ export default {
       if (!sameArtist) {
         this.artistBackground = null
         this.artistBackgrounds = []
+        this.artistLogo = undefined
         this.artistColor = null
         this.backgroundArtist = ''
       }
-      if (!useFanartStore().enabled || !artist) return
+      if (!useFanartStore().enabled || !artist) {
+        this.artistLogo = null
+        return
+      }
       let art: Awaited<ReturnType<typeof getArtistArt>> = null
       try {
-        art = await getArtistArt(artist)
+        art = await getArtistArt(artist, this.currentArtistMbid)
       } catch (error) {
         console.error('[now-playing] Fanart.tv lookup failed:', error)
       }
       if (this.currentArtist !== artist) return
+      this.artistLogo = art?.logo ?? null
       // Preload before setting it: the backdrop crossfades to the artist
       // image, and that only reads as a fade if the image is already
       // paintable when the swap happens.
@@ -1048,7 +1081,7 @@ export default {
       // The track may have moved on while the image loaded.
       if (this.backgroundArtist !== artist) return
       this.artistBackground = next
-      rememberBackground(artist, next)
+      rememberBackground(artist, next, this.currentArtistMbid)
       const color = await extractDominantColor(next, 'high')
       if (this.artistBackground !== next) return
       this.artistColor = color ? color.join(', ') : null
@@ -1062,7 +1095,7 @@ export default {
     async preloadNext(song: Song | null) {
       if (!song || !useFanartStore().enabled) return
       try {
-        const art = await getArtistArt(song.artist)
+        const art = await getArtistArt(song.artist, useLibraryStore().namesakeMbid(song.artistId))
         this.preloadedArt = { [song.artist]: art }
         if (art?.background) await preloadImage(art.background)
       } catch (error) {

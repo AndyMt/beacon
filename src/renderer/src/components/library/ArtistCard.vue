@@ -19,9 +19,15 @@
         <div
           v-else-if="column.key === 'name'"
           class="artist-row__name text-body-medium"
-          :title="artist.name"
+          :title="artist.disambiguation ? `${artist.name} (${artist.disambiguation})` : artist.name"
         >
           {{ artist.name }}
+          <!-- Only here: a tile has no line to spare for it. -->
+          <span
+            v-if="artist.disambiguation"
+            class="artist-row__note text-body-small text-medium-emphasis"
+            >{{ artist.disambiguation }}</span
+          >
         </div>
         <span
           v-else-if="column.key === 'albumCount'"
@@ -106,7 +112,7 @@
       </div>
     </template>
     <!-- Right-click, not a click: the card's own click opens the artist. -->
-    <artist-context-menu ref="menu" :artist="artist" />
+    <artist-context-menu v-if="menuMounted" ref="menu" :artist="artist" />
   </div>
 </template>
 
@@ -114,6 +120,7 @@
 import CoverArt from './CoverArt.vue'
 import ArtistContextMenu from './ArtistContextMenu.vue'
 import RatingStars from './RatingStars.vue'
+import { lazyMenuMixin } from './lazyMenu'
 import { useLinkedServersStore } from '@/stores/linkedServers'
 import { useLibraryStore } from '@/stores/library'
 import { useAuthStore } from '@/stores/auth'
@@ -131,6 +138,7 @@ import { formatDate } from '@/services/library/songFormat'
 export default {
   name: 'ArtistCard',
   components: { CoverArt, ArtistContextMenu, RatingStars },
+  mixins: [lazyMenuMixin],
   props: {
     artist: {
       type: Object as () => Artist,
@@ -206,13 +214,6 @@ export default {
     },
   },
   methods: {
-    /** $refs is deliberately read here rather than in a computed: it is
-     * not reactive, so a computed would cache the `undefined` it saw before
-     * the menu was ever mounted and never look again. */
-    openMenu(event: MouseEvent): void {
-      const menu = this.$refs.menu as { open: (event: MouseEvent) => void } | undefined
-      menu?.open(event)
-    },
     async toggleStar() {
       await useLibraryStore().toggleFavorite('artist', this.artist)
     },
@@ -246,6 +247,10 @@ export default {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.artist-row__note {
+  margin-left: 6px;
 }
 
 .artist-row__figure {

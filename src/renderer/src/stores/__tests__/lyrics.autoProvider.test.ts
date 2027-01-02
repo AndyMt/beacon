@@ -12,6 +12,11 @@ vi.mock('@/services/connect/lyrics', () => ({
   searchLyrics: vi.fn(),
 }))
 
+vi.mock('@/services/lyrics/lyricsSheets', () => ({
+  fetchAccountSheet: vi.fn(async () => null),
+  reportSheet: vi.fn(async (_songId: string, sheet: unknown) => sheet),
+}))
+
 /** ensureLoaded()'s use of stores/lyricsProviders.ts — the third-party
  * fallback used to run unconditionally; it now only fires for whatever is
  * currently enabled there (every provider, by default — see that store's
@@ -67,8 +72,52 @@ describe('lyrics store — provider gating', () => {
 
     expect(connectLyrics.autoLyrics).toHaveBeenCalledWith(
       expect.objectContaining({ name: song.title, artist: song.artist }),
-      ['lrclib.net', 'lrc.red', 'NetEase'],
+      ['lrclib.net', 'lrc.red', 'NetEase', 'Lastwave'],
     )
+  })
+
+  function stubFailingThenTaggedFile(library: LibraryStore) {
+    const getLyricsBySongId = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Subsonic request failed: 502'))
+      .mockResolvedValue([{ lang: 'xxx', synced: false, line: [{ value: 'From the file' }] }])
+    vi.spyOn(library, 'client').mockReturnValue({ getLyricsBySongId } as unknown as ReturnType<
+      LibraryStore['client']
+    >)
+  }
+
+  it('asks the providers where the file could not be asked, and the file again next time', async () => {
+    const song = makeSong('a')
+    vi.mocked(connectLyrics.autoLyrics).mockResolvedValue({
+      source: 'lrclib.net',
+      id: '1',
+      lyrics: 'From a provider',
+    } as never)
+    const { lyrics, library, auth, providers } = await loadStores()
+    auth.serverType = 'subsonic'
+    providers.setEnabled(['lrclib.net'])
+    stubFailingThenTaggedFile(library)
+
+    await lyrics.ensureLoaded(song)
+    expect(lyrics.lines.map((line) => line.text)).toEqual(['From a provider'])
+
+    await lyrics.ensureLoaded(song)
+    await vi.waitFor(() => expect(lyrics.source).toBe('file'))
+  })
+
+  it('does not settle on "no lyrics" where the file could not be asked', async () => {
+    const song = makeSong('a')
+    vi.mocked(connectLyrics.autoLyrics).mockResolvedValue(null)
+    const { lyrics, library, auth, providers } = await loadStores()
+    auth.serverType = 'subsonic'
+    providers.setEnabled(['lrclib.net'])
+    stubFailingThenTaggedFile(library)
+
+    await lyrics.ensureLoaded(song)
+    expect([lyrics.source, lyrics.error]).toEqual([null, false])
+
+    await lyrics.ensureLoaded(song)
+    expect(lyrics.source).toBe('file')
   })
 
   function stubSongDetails(library: LibraryStore, getSongDetails: () => Promise<unknown>) {

@@ -1,3 +1,4 @@
+import { getHealth, postSignOut } from '../config'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
@@ -32,13 +33,18 @@ describe('fetchConnect', () => {
     expect((init!.headers as Record<string, string>)['X-Connect-Session']).toBe('test-session')
   })
 
-  it('omits the session header when withSession is false', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(200, { ok: true }))
-
-    await fetchConnect('/config', { withSession: false })
-
-    const [, init] = vi.mocked(fetch).mock.calls[0]!
-    expect((init!.headers as Record<string, string>)['X-Connect-Session']).toBeUndefined()
+  it('names the session at a sign-in somewhere only while signed in here', async () => {
+    const auth = useAuthStore()
+    const sent = async (path: string) => {
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(200, { ok: true }))
+      await fetchConnect(path, { withSession: false })
+      const [, init] = vi.mocked(fetch).mock.lastCall!
+      return (init!.headers as Record<string, string>)['X-Connect-Session']
+    }
+    expect(await sent('/own-library/sign-in')).toBeUndefined()
+    auth.authenticated = true
+    expect(await sent('/own-library/sign-in')).toBe('test-session')
+    expect(await sent('/config')).toBeUndefined()
   })
 
   it('sends a file as it is, with its own content type', async () => {
@@ -108,6 +114,25 @@ describe('fetchConnect', () => {
     expect((error as ConnectApiError).message).toContain('http://connect.local/devices/abc')
   })
 
+  it('does not sign in again over /health, which signing in itself waits for', async () => {
+    const auth = useAuthStore()
+    const again = vi.spyOn(auth, 'signInAgain')
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(401, {}))
+    await expect(getHealth()).rejects.toBeInstanceOf(ConnectApiError)
+    expect(again).not.toHaveBeenCalled()
+    const [, init] = vi.mocked(fetch).mock.calls[0]!
+    expect((init!.headers as Record<string, string>)['X-Connect-Session']).toBe('test-session')
+  })
+
+  it('names the key it ends, also after a refused sign-in', async () => {
+    useAuthStore().authenticated = false
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(200, {}))
+    await postSignOut()
+    const [, init] = vi.mocked(fetch).mock.calls[0]!
+    expect(init!.keepalive).toBe(true)
+    expect((init!.headers as Record<string, string>)['X-Connect-Session']).toBe('test-session')
+  })
+
   it('on a 401, re-authenticates once and retries the request', async () => {
     const auth = useAuthStore()
     const authenticate = vi.spyOn(auth, '_authenticate').mockImplementation(async () => {
@@ -151,10 +176,35 @@ describe('fetchConnect', () => {
     expect(authenticate).not.toHaveBeenCalled()
   })
 
-  it('throws a real ConnectUnauthorizedError and clears `authenticated` when the retry itself fails', async () => {
+  it('stays signed in while the media server cannot be asked', async () => {
     const auth = useAuthStore()
     auth.authenticated = true
-    vi.spyOn(auth, '_authenticate').mockRejectedValueOnce(new Error('still unauthenticated'))
+    const down = { error: 'login_failed', reason: 'unreachable', detail: 'no route' }
+    vi.spyOn(auth, '_authenticate').mockRejectedValueOnce(new ConnectApiError('', down, 502))
+    vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(401, { detail: 'Session expired' }))
+
+    await expect(fetchConnect('/devices')).rejects.toBeInstanceOf(ConnectUnauthorizedError)
+    expect(auth.authenticated).toBe(true)
+  })
+
+  it('reports what the request itself failed with after signing in again', async () => {
+    const auth = useAuthStore()
+    auth.authenticated = true
+    vi.spyOn(auth, '_authenticate').mockResolvedValueOnce()
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse(401, { detail: 'Session expired' }))
+      .mockResolvedValueOnce(jsonResponse(409, { detail: 'busy' }))
+
+    await expect(fetchConnect('/devices')).rejects.toMatchObject({ status: 409 })
+    expect(auth.authenticated).toBe(true)
+  })
+
+  it('throws a real ConnectUnauthorizedError and clears `authenticated` when signing in again is refused', async () => {
+    const auth = useAuthStore()
+    auth.authenticated = true
+    vi.spyOn(auth, '_authenticate').mockRejectedValueOnce(
+      new ConnectApiError('', { error: 'login_failed', reason: 'server_not_allowed' }, 403),
+    )
     vi.mocked(fetch).mockResolvedValueOnce(jsonResponse(401, { detail: 'Session expired' }))
 
     await expect(fetchConnect('/devices')).rejects.toBeInstanceOf(ConnectUnauthorizedError)

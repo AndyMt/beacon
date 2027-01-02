@@ -43,11 +43,11 @@
             :song="song"
             :index="index"
             :is-current="index === playbackStore.currentIndex"
-            :audible="index === playbackStore.currentIndex && !playbackStore.radioStation"
+            :audible="index === playbackStore.heardIndex && !playbackStore.radioStation"
             :repeating-one="playbackStore.repeatMode === 'one'"
             :drag-over-position="dragIndex !== index ? dragOverPosition(index) : null"
             :dragging="dragIndex === index"
-            :locked-next="index === playbackStore.lockedNextIndex"
+            :locked-next="playbackStore.lockedIndexes.includes(index)"
             @play="onRowPlay(index)"
             @remove="playbackStore.removeFromQueue(index)"
             @drag-start="onDragStart(index, $event)"
@@ -62,7 +62,7 @@
     </div>
 
     <empty-state
-      v-else
+      v-if="!playbackStore.queue.length"
       icon="mdi-playlist-music-outline"
       :title="$t('queue.empty')"
       :text="$t('queue.emptyHint')"

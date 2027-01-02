@@ -7,22 +7,30 @@ of it together.
 
 import asyncio
 import hashlib
+import itertools
 import logging
 import os
 from urllib.parse import parse_qs, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel
 
 from core import (
+    account_settings,
+    allowed_servers,
+    auth,
     cast_permissions,
     client_cert,
     guest,
     linked_servers,
     login_access,
     login_addresses,
+    login_tries,
     media_login,
+    radio_history,
+    session_keys,
 )
+from core.accounts import normalize_server_url
 from core.auth import require_token
 from core.cast_position import resync_position_periodically
 from core.claims import claims
@@ -31,8 +39,9 @@ from core.radio_position import RadioPositionTracker
 from core.session import (
     SessionState,
     build_status_dict,
-    current_stream_dispatch,
+    current_reconnect_args,
     get_session,
+    registry,
     require_authenticated_session,
 )
 from core.state import delivery_class_for, first_radio_position_delivery, radio_dispatch_url
@@ -57,12 +66,15 @@ from media.login_errors import (
     NO_VERDICT,
     REASON_INVALID_URL,
     REASON_OTHER_ACCOUNT,
+    REASON_PLEX_UNCONFIRMED,
     REASON_REJECTED,
+    REASON_SERVER_NOT_ALLOWED,
     REASON_UNREACHABLE,
     LoginFailed,
     login_failed,
 )
-from media.plex import account_username_for_server_token
+from media.plex import login_behind_server_token
+from routes.login_servers import sign_out_refused
 
 logger = logging.getLogger("connect.devices")
 router = APIRouter(dependencies=[Depends(require_token)])
@@ -120,31 +132,44 @@ class ConfigRequest(BaseModel):
 async def _resolve_plex_name(
     media: PlexClient, account: ResolvedAccount, req: ConfigRequest
 ) -> ResolvedAccount:
-    """Fills in the account name Plex's server token cannot give, for cast
-    permissions. Right after a PIN login the frontend sends the account
-    token along; plex.tv confirms the server token belongs to it and names
-    it, and the pair is remembered (core/cast_permissions.py) so a later
-    /config with only the server token - a reload, a restart - still knows.
-    Anything that fails leaves the name empty, which the rules treat as
-    "not listed"."""
+    """Fills in the account name Plex's server token cannot give. Right after
+    a PIN login the frontend sends the account token along; plex.tv says
+    whose the server token is and for which server, and that is remembered
+    (core/cast_permissions.py) so a later /config with only the server
+    token - a reload, a restart - still knows. Anything that fails leaves
+    the name empty, which the cast rules treat as "not listed"."""
     server_id = account.server_id or (
         f"plex://{req.machine_identifier}" if req.machine_identifier else ""
     )
-    name = ""
+    name, owned = "", None
     if req.plex_account_token:
         try:
-            name = await asyncio.to_thread(
-                account_username_for_server_token, req.plex_account_token, media.token
+            login = await asyncio.to_thread(
+                login_behind_server_token, req.plex_account_token, media.token
             )
         except Exception as e:
             logger.warning(f"[config] Could not confirm the Plex account at plex.tv: {e}")
-        if name:
+            login = None
+        if login and login.username:
+            name, owned = login.username, login.owned
+            # Not what the server at that address calls itself.
+            server_id = f"plex://{login.machine_identifier}"
             await asyncio.to_thread(
-                cast_permissions.remember_plex_account, media.token, server_id, name
+                cast_permissions.remember_plex_account, media.token, server_id, name, owned
             )
     if not name:
         name = await asyncio.to_thread(cast_permissions.known_plex_account, media.token, server_id)
-    return account._replace(username=name, verified=bool(name), server_id=server_id)
+        owned = await asyncio.to_thread(cast_permissions.owns_plex_server, media.token, server_id)
+    if auth.HOSTED and account.is_admin and name and owned is None:
+        # Remembered before plex.tv was asked about this. The server at that
+        # address says administrator, but anybody can choose the address.
+        raise LoginFailed(REASON_PLEX_UNCONFIRMED, req.url)
+    return account._replace(
+        username=name,
+        verified=bool(name),
+        server_id=server_id,
+        is_admin=account.is_admin and (owned is True or (owned is None and not auth.HOSTED)),
+    )
 
 
 def _clean_internal_url(internal_url: str, url: str) -> str:
@@ -175,6 +200,16 @@ def _login_name(account: ResolvedAccount | None, req: ConfigRequest) -> str:
 
 def _subsonic_param(req: ConfigRequest, name: str) -> str:
     return parse_qs(req.credential).get(name, [""])[0]
+
+
+def _account_name(login_name: str, req: ConfigRequest) -> str:
+    """The name to file this login's things under. As the frontend spells it
+    where that is the confirmed name; a name nobody confirmed counts only in
+    the desktop app, whose one user it can only be."""
+    if login_name:
+        same = req.username.casefold() == login_name.casefold()
+        return req.username if same else login_name
+    return "" if auth.HOSTED else req.username
 
 
 def _login_password(req: ConfigRequest) -> str:
@@ -221,7 +256,9 @@ async def _check_access_login(media, account: ResolvedAccount | None, req: Confi
     return password
 
 
-async def _who_signed_in(media, req: ConfigRequest) -> tuple[ResolvedAccount | None, bool]:
+async def _who_signed_in(
+    media, req: ConfigRequest, client: str
+) -> tuple[ResolvedAccount | None, bool]:
     """The account behind the login as the login address reports it, and
     whether that address was reached. If it was not, a login it confirmed
     before still counts for an account with an internal address; the caller
@@ -232,7 +269,15 @@ async def _who_signed_in(media, req: ConfigRequest) -> tuple[ResolvedAccount | N
         # shared CONNECT_TOKEN only proves "this request came through our nginx",
         # not that the caller is a legitimate media-server user (see
         # core/session.py's require_authenticated_session).
-        await asyncio.to_thread(media.ping)
+        await asyncio.to_thread(
+            login_tries.guarded,
+            media.ping,
+            client,
+            server_type,
+            req.url,
+            _subsonic_param(req, "u") if server_type == "subsonic" else "",
+            req.credential,
+        )
     except LoginFailed as e:
         known = None
         # An access just entered has to work, whatever was confirmed before.
@@ -258,7 +303,10 @@ async def _who_signed_in(media, req: ConfigRequest) -> tuple[ResolvedAccount | N
     # enforcement treats an unresolved account as "not listed" rather than
     # as an open door (core/cast_permissions.py's is_allowed()).
     try:
-        account = await resolve_account(media, req.username)
+        # Never `req.username`: a server may tell an administrator about
+        # anybody, and the login would become theirs.
+        asked = _subsonic_param(req, "u") if server_type == "subsonic" else req.username
+        account = await resolve_account(media, asked)
     except Exception as e:
         logger.warning(f"[config] Could not resolve the account for {req.url}: {e}")
         account = None
@@ -282,9 +330,45 @@ async def _at_internal_address(media, internal_url: str, required: bool) -> Medi
     return inside
 
 
+def _take_over_settings(identity: tuple[str, str, str], server: str, typed: str) -> None:
+    """Up to 2.1 the settings lay under the name as typed, also where the
+    server calls the account something else. Not if that is somebody's real
+    name: anything can be typed."""
+    server_type, url, name = identity
+    known = cast_permissions.known_accounts(server_type.lower(), server)
+    if typed.casefold() in (known_name.casefold() for known_name in known):
+        return
+    # max@example.org or EXAMPLE\max for max.
+    if name.casefold() not in (typed.split("@")[0].casefold(), typed.split("\\")[-1].casefold()):
+        return
+    settings = account_settings.load(server_type, url, typed)
+    if not settings or account_settings.load(*identity):
+        return
+    try:
+        account_settings.save(*identity, settings)
+    except OSError:
+        pass  # Logged there. The settings start over, the login is fine.
+
+
+# Counts /config calls, see SessionState.config_seq.
+_config_calls = itertools.count(1)
+
+
 @router.post("/config")
-async def configure(req: ConfigRequest, session: SessionState = Depends(get_session)):
+async def configure(req: ConfigRequest, client: str = Depends(login_tries.client_address)):
+    """Verifies a login against its media server and hands out the key to the
+    account's session, which every other route wants to see."""
+    # Claimed before anything slow below, see SessionState.config_seq.
+    seq = next(_config_calls)
+    # Whatever else it says it is, it is asked as a Subsonic server.
     server_type = req.server_type.lower()
+    if server_type not in ("jellyfin", "plex"):
+        server_type = "subsonic"
+    # Everything below has to judge it as the same one.
+    req.server_type = server_type
+    if server_type == "subsonic" and len(parse_qs(req.credential).get("u", [])) > 1:
+        # Which of them the server checks is anybody's guess.
+        raise LoginFailed(REASON_REJECTED, "more than one user name")
     if _SERVER_LOCK and _LOCKED_URLS and req.url.rstrip("/") not in _LOCKED_URLS:
         logger.warning(f"[config] Rejected — url outside SERVER_LOCK allow-list: {req.url}")
         raise HTTPException(
@@ -302,6 +386,7 @@ async def configure(req: ConfigRequest, session: SessionState = Depends(get_sess
         raise HTTPException(
             status_code=403, detail="This deployment does not allow an access of one's own"
         )
+    await asyncio.to_thread(allowed_servers.check, server_type, req.url)
     # The own library is reached where it runs, by everyone.
     own_internal_url = media_login.takes_own_internal_url(
         server_type
@@ -314,13 +399,6 @@ async def configure(req: ConfigRequest, session: SessionState = Depends(get_sess
         await asyncio.to_thread(login_target.check, req.url)
     if entered:
         await asyncio.to_thread(login_target.check, entered, True)
-
-    # See config_seq's own comment — claimed before anything slow below so
-    # a second, newer /config call landing while this one is still verifying
-    # its credential is what actually gets applied, not whichever of the two
-    # happens to finish last.
-    session.config_seq += 1
-    seq = session.config_seq
 
     access, access_key = await asyncio.to_thread(
         media_login.access_for,
@@ -343,13 +421,28 @@ async def configure(req: ConfigRequest, session: SessionState = Depends(get_sess
         access=access,
     )
 
-    account, reached = await _who_signed_in(media, req)
+    account, reached = await _who_signed_in(media, req, client)
     sealing_password = ""
     if access and reached and server_type == "subsonic":
         sealing_password = await _check_access_login(media, account, req)
     resolved = getattr(media, "resolved_url", "") or ""
 
     login_name = _login_name(account, req)
+    name = _account_name(login_name, req)
+    server_url = (account.server_id if account else "") or req.url
+    first_admin = await asyncio.to_thread(
+        allowed_servers.admit,
+        server_type,
+        server_url,
+        req.url,
+        # A Subsonic or Jellyfin server is its address.
+        server_type != "plex" or bool(account and account.verified),
+        bool(account and account.is_admin),
+    )
+    if first_admin:
+        # Before anything below can fail: nobody is first a second time.
+        await sign_out_refused()
+    signed_in_with = media
     internal_url = ""
     if own_internal_url:
         stored = await asyncio.to_thread(login_addresses.chosen, server_type, req.url, login_name)
@@ -362,33 +455,67 @@ async def configure(req: ConfigRequest, session: SessionState = Depends(get_sess
             # Just removed, with nothing else to reach the server at.
             raise LoginFailed(REASON_UNREACHABLE, req.url)
 
+    session = await registry.get_or_create(
+        session_keys.session_id_for(
+            server_type, normalize_server_url(server_url), login_name, req.credential
+        )
+    )
+    if reached:
+        await asyncio.to_thread(
+            login_tries.keep, server_type, req.url, req.credential, session.session_id
+        )
     if account and account.username:
         linked_to = (server_type_name(media), account.server_id or req.url, account.username)
         await asyncio.to_thread(linked_servers.attach, media, linked_to, session.media)
+    else:
+        # Good enough for the radio stations kept here, the only thing that
+        # goes by it, not for the linked servers' logins. Logins that send no
+        # name either share one list per server.
+        media.account = (server_type_name(media), server_url, name)
 
-    if session.config_seq != seq:
+    key = session_keys.key_for(session.session_id, req.credential)
+    if session.config_seq > seq:
         logger.info(
             f"[config] Superseded by a newer /config call for this session — "
             f"discarding this one's result ({req.url})"
         )
-        return {"status": "ok"}
+        registry.let_in(key, session, signed_in_with)
+        return {"status": "ok", "session": key}
 
+    session.config_seq = seq
     session.media = media
     session.authenticated = True
+    registry.let_in(key, session, signed_in_with)
     # Issued for the previous login, which may have been someone else.
     session.navidrome_token = ""
     session.account_server_type = server_type_name(media)
-    session.account_server_url = (account.server_id if account else "") or req.url
+    session.account_server_url = server_url
     session.account_username = account.username if account else ""
     session.account_is_admin = bool(account and account.is_admin)
     session.account_role_known = account is not None
-    session.settings_identity = (req.server_type, req.url, req.username)
-    # The verified name when there is one, so "in use by" shows the real
-    # account; the request body's value stays the fallback for a server
-    # that could not answer (and for Plex, until plex.tv has confirmed it).
-    session.display_name = (
-        account.username if account and account.username else req.username
-    ) or session.session_id
+    session.settings_identity = (req.server_type, req.url, name) if name else None
+    # The verified name when there is one, so "in use by" shows the real account.
+    session.display_name = (account.username if account else "") or name
+    if not await asyncio.to_thread(
+        allowed_servers.may_stay, server_type, server_url, req.url, session.account_username
+    ):
+        # Removed, or somebody else's was the first, while this one was asked.
+        registry.sign_out(session)
+        raise LoginFailed(REASON_SERVER_NOT_ALLOWED, req.url)
+    if session.settings_identity:
+        asked_as = (server_type, normalize_server_url(req.url), req.username)
+        session.settings_identities[asked_as] = session.settings_identity
+    if name and req.username and req.username != name:
+        await asyncio.to_thread(
+            _take_over_settings, session.settings_identity, session.account_server_url, req.username
+        )
+    await asyncio.to_thread(
+        radio_history.carry_over,
+        session.session_id,
+        req.server_type,
+        req.url,
+        [identity for identity in (login_name and req.user_id, name) if identity],
+    )
     # Remember the verified account for the cast-permissions picker: it is
     # the one account list that works across every server type (see
     # core/cast_permissions.py's known_accounts). Off the event loop — it
@@ -441,7 +568,7 @@ async def configure(req: ConfigRequest, session: SessionState = Depends(get_sess
     # and only for clients that can tell us (see SubsonicClient._get); an
     # internal-URL override deliberately reports nothing, since that address
     # is ours to reach, not necessarily the browser's.
-    answer = {"status": "ok"}
+    answer = {"status": "ok", "session": key}
     if resolved and resolved != req.url.rstrip("/"):
         logger.info(f"[config] Login URL {req.url} actually resolves to {resolved}")
         answer["resolved_url"] = resolved
@@ -451,6 +578,16 @@ async def configure(req: ConfigRequest, session: SessionState = Depends(get_sess
     if access_key:
         answer["access_key"] = access_key
     return answer
+
+
+@router.post("/sign-out", dependencies=[Depends(require_authenticated_session)])
+async def sign_out(
+    x_connect_session: str | None = Header(default=None), session: str | None = Query(default=None)
+) -> dict:
+    """This login only; a device with the very same one signs in again by
+    itself. What is playing on speakers plays on."""
+    registry.forget_key(x_connect_session or session or "")
+    return {"status": "ok"}
 
 
 @router.get("/health")
@@ -656,7 +793,7 @@ def _hand_over_radio_tracker(
         return
     # What a fresh dispatch to this station would use.
     replacement = first_radio_position_delivery(
-        new_delivery, radio_dispatch_url(session.session_id, st.radio_info)
+        new_delivery, radio_dispatch_url(session.stream_key, st.radio_info)
     )
     if replacement is None:
         session.radio_position_tracker = None
@@ -689,12 +826,13 @@ async def _hand_over_to_remaining(
     )
     st.active_delivery = new_delivery
 
-    if need_restart and st.is_streaming:
-        url, content_type = current_stream_dispatch(session)
-        title = st.radio_info["title"] if st.radio_info else "Connect"
-        logger.info(f"[device-stop] Restarting stream: {url}")
+    # Not while paused: that would start music in a room nobody pressed play
+    # in, and /resume dispatches to the whole set anyway.
+    if need_restart and st.is_streaming and not st.clock.is_paused:
+        reconnect_args = current_reconnect_args(session)
+        logger.info(f"[device-stop] Restarting stream: {reconnect_args[0]}")
         try:
-            await new_delivery.play(url, title, content_type=content_type)
+            await new_delivery.play(*reconnect_args)
         except Exception:
             logger.exception("[device-stop] Restart error")
 

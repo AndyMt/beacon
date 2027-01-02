@@ -12,6 +12,11 @@ vi.mock('@/services/connect/lyrics', () => ({
   searchLyrics: vi.fn(),
 }))
 
+vi.mock('@/services/lyrics/lyricsSheets', () => ({
+  fetchAccountSheet: vi.fn(async () => null),
+  reportSheet: vi.fn(async (_songId: string, sheet: unknown) => sheet),
+}))
+
 function result(id: string): LyricSearchResult {
   return {
     id,
@@ -115,6 +120,26 @@ describe('lyrics store — held candidates', () => {
     expect(lyrics.candidatesSongId).toBeNull()
   })
 
+  it('searches for the next song without waiting for the last one', async () => {
+    const lyrics = useLyricsStore()
+    lyrics.songId = 'a'
+    let answer: (found: Record<string, LyricSearchResult[]>) => void = () => {}
+    vi.mocked(connectLyrics.searchLyrics).mockReturnValueOnce(
+      new Promise((resolve) => (answer = resolve)),
+    )
+    const last = lyrics.loadCandidates(makeSong('a'))
+    await vi.waitFor(() => expect(connectLyrics.searchLyrics).toHaveBeenCalled())
+    lyrics.songId = 'b'
+    vi.mocked(connectLyrics.searchLyrics).mockResolvedValue({ lrclib: [result('2')] })
+
+    await lyrics.loadCandidates(makeSong('b'))
+    answer({ lrclib: [result('1')] })
+    await last
+
+    expect(lyrics.candidates).toEqual({ lrclib: [result('2')] })
+    expect(lyrics.candidatesLoading).toBe(false)
+  })
+
   it('retries after a failed search instead of holding on to the failure', async () => {
     const lyrics = useLyricsStore()
     lyrics.songId = 'a'
@@ -169,5 +194,33 @@ describe('lyrics store — held candidates', () => {
     await lyrics.selectCandidate(makeSong('a'), 'SimpMusic', '1')
 
     expect(lyrics.candidates?.SimpMusic?.[0]?.isSync).toBe(false)
+  })
+})
+
+describe('lyrics store — a match picked during the automatic lookup', () => {
+  it('stays when the lookup comes back after it', async () => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    vi.mocked(connectLyrics.getLyricsByRemoteId).mockResolvedValue('[00:10.00]the picked one')
+    let answer!: (found: Awaited<ReturnType<typeof connectLyrics.autoLyrics>>) => void
+    vi.mocked(connectLyrics.autoLyrics).mockReturnValue(new Promise((done) => (answer = done)))
+    const song = makeSong('picked-meanwhile')
+    const lyrics = useLyricsStore()
+
+    const lookup = lyrics.ensureLoaded(song)
+    await vi.waitFor(() => expect(connectLyrics.autoLyrics).toHaveBeenCalled())
+    await lyrics.selectCandidate(song, 'lrclib', '7')
+    answer({
+      id: '1',
+      name: 'A Song',
+      artist: 'An Artist',
+      source: 'lrclib',
+      lyrics: '[00:10.00]the automatic one',
+    })
+    await lookup
+
+    expect(lyrics.lines.map((line) => line.text)).toEqual(['the picked one'])
+    await lyrics.ensureLoaded(song)
+    expect(lyrics.lines.map((line) => line.text)).toEqual(['the picked one'])
   })
 })

@@ -3,7 +3,8 @@
  * since no server we speak to reports any of it per artist. An artist only
  * heard as a guest on someone else's song counts too - see creditedNames(). */
 
-import { artistNameKey, creditedNames } from '@/services/artistCredits'
+import { VARIOUS_ARTISTS, artistNameKey, creditedId, creditedNames } from '@/services/artistCredits'
+import { followSongFields, rawList } from '@/services/library/rawPass'
 import type { Namesakes } from '@/services/library/mergeArtists'
 import { serverOf } from '@/services/serverIds'
 import type { Song } from '@/types/library'
@@ -42,24 +43,38 @@ export function artistStatsKey(
 }
 
 /** Whom a song credited to `name` counts for. Of several people that is the
- * one its server has, as on the artist page (fetchAllSongsForArtist()). */
-function creditedKeys(name: string, songId: string, namesakes: Namesakes): string[] {
+ * one the song names by id, otherwise whoever its server has, as on the
+ * artist page (fetchAllSongsForArtist()). */
+function creditedKeys(name: string, song: Song, namesakes: Namesakes): string[] {
   const people = namesakes.get(name)
   if (!people) return [name]
-  const there = people.filter(({ servers }) => servers.has(serverOf(songId)))
+  const id = creditedId(song, name)
+  const person = id && people.find(({ ids }) => ids.has(id))
+  if (person) return [person.key]
+  const there = people.filter(({ servers }) => servers.has(serverOf(song.id)))
   return (there.length ? there : people).map(({ key }) => key)
 }
 
-/** Every credited artist's figures, by artistStatsKey(). */
+const NO_ALBUMS: ReadonlySet<string> = new Set()
+
+/** Every credited artist's figures, by artistStatsKey(). The songs on
+ * `compilations`, the albums of "Various Artists", are that entry's too. */
 export function artistStatsByName(
   songs: readonly Song[],
   namesakes: Namesakes = NO_NAMESAKES,
+  compilations: ReadonlySet<string> = NO_ALBUMS,
 ): Map<string, ArtistStats> {
+  followSongFields(['playCount', 'lastPlayed'])
   const stats = new Map<string, ArtistStats>()
   const genreCounts = new Map<string, Map<string, number>>()
-  for (const song of songs) {
-    const keys = creditedNames(song.artist).flatMap((name) =>
-      namesakes.size ? creditedKeys(name, song.id, namesakes) : name,
+  for (const song of rawList(songs)) {
+    const credited = creditedNames(song.artist)
+    const names =
+      compilations.has(song.albumId) && !credited.includes(VARIOUS_ARTISTS)
+        ? [...credited, VARIOUS_ARTISTS]
+        : credited
+    const keys = names.flatMap((name) =>
+      namesakes.size ? creditedKeys(name, song, namesakes) : name,
     )
     for (const name of keys) {
       let entry = stats.get(name)

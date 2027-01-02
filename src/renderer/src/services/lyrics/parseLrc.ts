@@ -1,8 +1,22 @@
 import type { StructuredLyrics } from '@/services/subsonic/types'
 
+/** When the singing gets to a place in a line's text: a word, or a syllable
+ * of one. */
+export interface SungFrom {
+  /** The index in the text. */
+  from: number
+  /** Seconds, on the song's clock like the line's own. */
+  time: number
+}
+
 export interface LyricLine {
   time: number
   text: string
+  /** In order; only where the source times its words. */
+  words?: SungFrom[]
+  /** When its last word is over, or begins where the source does not say;
+   * along with `words`. The next line may have begun by then. */
+  ends?: number
 }
 
 export interface ParsedLyrics {
@@ -28,7 +42,30 @@ export interface ParsedLyrics {
 //
 // Minutes are 1-3 digits, not exactly 2: a track past an hour, or a source
 // that writes them unpadded, is still a valid timestamp.
-const LEADING_TAG = /^\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?(?:-\d+)?\]/
+//
+// Some have a colon before the fraction too ([00:10:50] is 10.5 seconds, not
+// an hour's notation) or spaces around the tags.
+const LEADING_TAG = /^\s*\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?(?:-\d+)?\]/
+
+// The headers known by name, which an untimed sheet would show as lyrics. Not
+// any tag: "[Chorus: Both]" belongs to the words.
+const HEADER = /^\[(?:ti|ar|al|au|by|re|ve|length|offset|la|lang|tool):.*\]$/i
+
+function isPlainLine(line: string): boolean {
+  return line.length > 0 && !HEADER.test(line)
+}
+
+// lrc.red's word times: `<00:08.90>it's <00:09.24>me <00:10.34>`, the last
+// one being where the line ends.
+const WORD_TAG = /<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>/g
+
+function seconds(minutes: string, whole: string, fraction?: string): number {
+  // LRC's fraction is centiseconds (2 digits) by convention, though some
+  // sources emit 3 (milliseconds) — pad/truncate to milliseconds either
+  // way before dividing, rather than assuming a fixed digit count.
+  const millis = fraction ? Number(fraction.padEnd(3, '0').slice(0, 3)) : 0
+  return Number(minutes) * 60 + Number(whole) + millis / 1000
+}
 
 /** Spaces a line must not break at: no-break, figure and narrow no-break.
  * NetEase separates the words of some sheets with nothing else (401 of them
@@ -37,15 +74,53 @@ const LEADING_TAG = /^\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?(?:-\d+)?\]/
  * lyrics panel instead of wrapping. */
 const NON_BREAKING_SPACE = /[\u00a0\u2007\u202f]/g
 
-/** A lyric's text as it is shown: plain spaces, trimmed. */
-function lyricText(value: string): string {
-  return value.replace(NON_BREAKING_SPACE, ' ').trim()
+// Cyrillic letters that look just like Latin ones, each above its twin.
+const CYRILLIC_TWINS = 'асеорхуіјѕАВЕКМНОРСТХІЈЅ'
+const LATIN_TWINS = 'aceopxyijsABEKMHOPCTXIJS'
+const LETTERS = /\p{L}+/gu
+
+/** Some sheets have Cyrillic letters in the middle of Latin words ("mak\u0435";
+ * 67 of 48,000 cached lines, 2027-01-01). A font without them shows the
+ * word, or in Strange Attractors the whole line, in another one. Changed
+ * only inside such words, and everywhere in a line that is Latin but for
+ * them, so real Cyrillic stays. One letter for one: the places of `words`
+ * stay right. */
+function withoutCyrillicTwins(value: string): string {
+  if (!/\p{Script=Cyrillic}/u.test(value)) return value
+  const cyrillic = value.match(/\p{Script=Cyrillic}/gu)!
+  const allTwins = (letters: string[]) => letters.every((letter) => CYRILLIC_TWINS.includes(letter))
+  const latinLine = /\p{Script=Latin}/u.test(value) && allTwins(cyrillic)
+  return value.replace(LETTERS, (word) => {
+    const foreign = word.match(/\p{Script=Cyrillic}/gu)
+    if (!foreign || !allTwins(foreign)) return word
+    if (!latinLine && !/\p{Script=Latin}/u.test(word)) return word
+    return word.replace(
+      /\p{Script=Cyrillic}/gu,
+      (letter) => LATIN_TWINS[CYRILLIC_TWINS.indexOf(letter)]!,
+    )
+  })
 }
 
-/** Lines parsed before the above existed, as the lyrics cache still holds
- * them, brought up to how they are parsed now. */
-export function withPlainSpaces(lines: LyricLine[]): LyricLine[] {
-  return lines.map((line) => ({ ...line, text: lyricText(line.text) }))
+/** A lyric's text as it is shown: plain spaces, trimmed, in one alphabet. */
+function lyricText(value: string): string {
+  return withoutCyrillicTwins(value.replace(NON_BREAKING_SPACE, ' ')).trim()
+}
+
+/** Lines parsed before the above existed, or before word times in a file were
+ * read, as the lyrics cache still holds them, brought up to how they are
+ * parsed now. */
+export function withCleanText(lines: LyricLine[]): LyricLine[] {
+  return withSoundWords(
+    lines.map((line) =>
+      line.words ? { ...line, text: lyricText(line.text) } : timedLine(line.time, line.text),
+    ),
+  )
+}
+
+/** One line and its text as a source has it, its words' times included. */
+function timedLine(time: number, tagged: string): LyricLine {
+  const { text, words, ends } = wordTimed(tagged)
+  return words.length ? { time, text, words, ends } : { time, text }
 }
 
 function parseLine(line: string): LyricLine[] {
@@ -53,16 +128,57 @@ function parseLine(line: string): LyricLine[] {
   const times: number[] = []
   let match: RegExpExecArray | null
   while ((match = LEADING_TAG.exec(rest))) {
-    const [, minutes, seconds, fraction] = match
-    // LRC's fraction is centiseconds (2 digits) by convention, though some
-    // sources emit 3 (milliseconds) — pad/truncate to milliseconds either
-    // way before dividing, rather than assuming a fixed digit count.
-    const millis = fraction ? Number(fraction.padEnd(3, '0').slice(0, 3)) : 0
-    times.push(Number(minutes) * 60 + Number(seconds) + millis / 1000)
+    times.push(seconds(match[1]!, match[2]!, match[3]))
     rest = rest.slice(match[0].length)
   }
-  const text = lyricText(rest)
-  return times.map((time) => ({ time, text }))
+  const { text, words, ends } = wordTimed(rest)
+  if (!words.length) return times.map((time) => ({ time, text }))
+  // Told for the first of several times a line is sung at.
+  return times.map((time) => ({
+    time,
+    text,
+    words: words.map((word) => ({ ...word, time: word.time - times[0]! + time })),
+    ends: ends - times[0]! + time,
+  }))
+}
+
+function wordTimed(tagged: string): { text: string; words: SungFrom[]; ends: number } {
+  let plain = ''
+  let read = 0
+  const marks: SungFrom[] = []
+  for (const match of tagged.matchAll(WORD_TAG)) {
+    plain += tagged.slice(read, match.index)
+    read = match.index + match[0].length
+    marks.push({ from: plain.length, time: seconds(match[1]!, match[2]!, match[3]) })
+  }
+  plain += tagged.slice(read)
+  const text = lyricText(plain)
+  const cut = plain.length - plain.trimStart().length
+  const words: SungFrom[] = []
+  for (const { from, time } of marks) {
+    let start = Math.max(0, from - cut)
+    while (text[start] === ' ') start++
+    if (start >= text.length) continue
+    if (words.at(-1)?.from === start) words.pop()
+    words.push({ from: start, time })
+  }
+  return { text, words, ends: marks.at(-1)?.time ?? 0 }
+}
+
+// Rounding is no reason to give up on a line.
+const WORDS_EARLY_SECONDS = 0.5
+
+/** Without the word times that cannot be right: those running backwards or
+ * from before their line. The line's own time still holds. Running on into
+ * the next line is right where two are sung at once. */
+function withSoundWords(lines: LyricLine[]): LyricLine[] {
+  return lines.map((line) => {
+    if (!line.words) return line
+    const sound = line.words.every(
+      ({ time }, k) => time >= (line.words![k - 1]?.time ?? line.time - WORDS_EARLY_SECONDS),
+    )
+    return sound ? line : { time: line.time, text: line.text }
+  })
 }
 
 /** Parses the raw string /lyrics/auto returns — LRC-formatted
@@ -76,11 +192,18 @@ export function parseLyrics(raw: string): ParsedLyrics {
   const synced = rawLines.flatMap(parseLine)
 
   if (synced.length > 0) {
-    return { synced: true, ...splitOffCredits(synced.sort((a, b) => a.time - b.time)) }
+    const lines = withSoundWords(synced.sort((a, b) => a.time - b.time))
+    return { synced: true, ...splitOffCredits(lines, true) }
   }
 
-  const plain = rawLines.map(lyricText).filter((line) => line.length > 0)
-  return { synced: false, ...splitOffCredits(plain.map((text) => ({ time: 0, text }))) }
+  const plain = rawLines.map(lyricText).filter(isPlainLine)
+  return {
+    synced: false,
+    ...splitOffCredits(
+      plain.map((text) => ({ time: 0, text })),
+      false,
+    ),
+  }
 }
 
 /** Credits some providers put at the top of a lyric sheet: "作曲 : ...",
@@ -100,11 +223,35 @@ export function parseLyrics(raw: string): ParsedLyrics {
  * in a lyric, and no rule here should be able to pull real lines out of
  * the middle of a song. */
 const CREDIT_PREFIX = /^\s*(?:[^:\s][^:]{0,29})\s:\s/
+// The roles such a line names. French puts a space before every colon, and
+// duets name the singer that way: "Elle me dit : viens danser".
+const CREDIT_ROLE = new RegExp(
+  '^\\s*(?:[^:]{0,20}(?:' +
+    '作词|作詞|填词|填詞|作曲|编曲|編曲|制作|製作|监制|監製|' +
+    '出品|发行|發行|企划|企劃|统筹|統籌|混音|母带|母帶|录音|錄音|' +
+    '和声|和聲|配唱|吉他|贝斯|貝斯|鼓|键盘|鍵盤|钢琴|鋼琴|弦乐|弦樂|[词詞曲]' +
+    ')[^:]{0,20}|(?:[a-z/&,.-]+\\s+){0,3}(?:' +
+    'producers?|composers?|lyricists?|lyrics?|songwriters?|writers?|arrangers?|' +
+    'arrangement|engineers?|mix(?:er|ing)?|mastering|publishers?|music|guitars?|bass|' +
+    'drums|piano|keyboards?|strings|(?:backing|background)\\s+vocals?' +
+    '))\\s:\\s',
+  'i',
+)
 const CREDIT_BY =
   /^\s*(?:lyrics?|music|composed|written|arranged|produced|mixed|mastered|vocals?)\s+by\b/i
 
-function isCreditLine(text: string): boolean {
-  return CREDIT_PREFIX.test(text) || CREDIT_BY.test(text)
+// Any other role counts only where the block of them sits: nobody sings yet
+// in the first second of a timed sheet.
+const CREDITS_UNTIL_S = 1
+// Lines spread further than this are sung, whatever they look like.
+const CREDITS_SPAN_S = 30
+
+function isCreditLine({ text, time }: LyricLine, synced: boolean): boolean {
+  return (
+    CREDIT_ROLE.test(text) ||
+    CREDIT_BY.test(text) ||
+    (synced && time < CREDITS_UNTIL_S && CREDIT_PREFIX.test(text))
+  )
 }
 
 /** Merges credits naming the same people under one line: a song written
@@ -134,10 +281,15 @@ function mergeSameCredits(credits: string[]): string[] {
   )
 }
 
-function splitOffCredits(lines: LyricLine[]): { lines: LyricLine[]; credits: string[] } {
+function splitOffCredits(
+  lines: LyricLine[],
+  synced: boolean,
+): { lines: LyricLine[]; credits: string[] } {
   let count = 0
-  while (count < lines.length && isCreditLine(lines[count]!.text)) count += 1
-  if (count === 0) return { lines, credits: [] }
+  while (count < lines.length && isCreditLine(lines[count]!, synced)) count += 1
+  const spread = count > 0 && lines[count - 1]!.time - lines[0]!.time > CREDITS_SPAN_S
+  if (count === 0 || (spread && !lines.slice(count).some((line) => line.text)))
+    return { lines, credits: [] }
   // A sheet that is credits all the way down is one some sources return
   // for a song they have no words for (NetEase does, verified 2026-08-27).
   // Emptying it out is right: two names are not a lyric sheet, and the
@@ -164,8 +316,8 @@ function splitOffCredits(lines: LyricLine[]): { lines: LyricLine[]; credits: str
  *
  * replaceAll over a regex on purpose — a literal NUL inside a regex is
  * exactly what no-control-regex exists to flag. */
-function cleanLyricText(value: string): string {
-  return lyricText(value.replaceAll('\u0000', ''))
+function withoutNul(value: string): string {
+  return value.replaceAll('\u0000', '')
 }
 
 /** Converts OpenSubsonic's getLyricsBySongId.view shape (already split
@@ -176,7 +328,7 @@ export function fromStructuredLyrics(lyrics: StructuredLyrics): ParsedLyrics {
   if (lyrics.synced) {
     const lines = lyrics.line
       .filter((line): line is { start: number; value: string } => line.start != null)
-      .map((line) => ({ time: line.start / 1000, text: cleanLyricText(line.value) }))
+      .map((line) => timedLine(line.start / 1000, withoutNul(line.value)))
     // Nothing but blanks is not a lyric sheet — answering with those would
     // stop the caller from falling back to a third-party lookup (see
     // stores/lyrics.ts) and leave an empty panel instead.
@@ -185,11 +337,12 @@ export function fromStructuredLyrics(lyrics: StructuredLyrics): ParsedLyrics {
     }
     // Lyrics copied into a file's tags carry whatever the source put at the
     // top, credits included.
-    return { synced: true, ...splitOffCredits(lines.sort((a, b) => a.time - b.time)) }
+    const sorted = withSoundWords(lines.sort((a, b) => a.time - b.time))
+    return { synced: true, ...splitOffCredits(sorted, true) }
   }
   const lines = lyrics.line
-    .map((line) => cleanLyricText(line.value))
-    .filter((value) => value.length > 0)
+    .map((line) => lyricText(withoutNul(line.value)))
+    .filter(isPlainLine)
     .map((text) => ({ time: 0, text }))
-  return { synced: false, ...splitOffCredits(lines) }
+  return { synced: false, ...splitOffCredits(lines, false) }
 }

@@ -5,6 +5,7 @@ import type { VisualizerFrame } from '@/services/connect/types'
 import type { LyricLine } from '@/services/lyrics/parseLrc'
 import type { MilkdropCover } from '@/services/milkdrop/textures'
 import type { BeatNow } from '@/services/milkdrop/beatSignal'
+import type { LyricNow } from '@/services/milkdrop/lyricLayer'
 import type { ThemePreference } from '@/plugins/theme'
 
 /** A song as the Now Playing presentation needs it - the app's own Song
@@ -97,6 +98,11 @@ export interface NowPlayingMilkdrop {
   preset: string | null
   /** The song's cover, which Beacon's own presets work into the picture. */
   cover: MilkdropCover | null
+  /** The address of the artist's logo: null for none, undefined while it is
+   * being looked up. */
+  logo: string | null | undefined
+  /** The next song's, as far as it is known. */
+  nextLogo: string | null
   /** Where the sound comes from: this device's own audio graph, or while
    * casting the waveform connect sends along with the bars' frames. */
   mode: 'local' | 'cast'
@@ -110,6 +116,14 @@ export interface NowPlayingMilkdrop {
    * there is none (and always on the guest page), which leaves the preset
    * to its own detection. */
   beat: () => BeatNow | null
+  /** The line to draw into the picture right now, read every frame; null
+   * for none (and always on the guest page, which has no switch for it). */
+  lyric: () => LyricNow | null
+  /** The song's title while it is time to show it, for a preset that letters
+   * words (services/milkdrop/lyricTitle.ts). */
+  title: () => LyricNow | null
+  /** Whether to hint that the song's lyrics can be put into the picture. */
+  hintAtLyrics: () => boolean
 }
 
 /** What a given host allows the presentation to do. The app turns everything
@@ -132,13 +146,25 @@ export interface NowPlayingCapabilities {
   /** A heart beside the phone's title, where the server has favourites.
    * The desktop has its own in the player bar. */
   favorite: boolean
+  /** Whether the song playing has a menu on the phone: it needs the
+   * library, which a guest and a preview are not in. */
+  songMenu: boolean
   /** The speaker's equalizer in the phone's toolbar, while casting. The
    * desktop has its own in the player bar. */
   equalizer: boolean
 }
 
+/** Where the lyrics are while Milkdrop is on: nowhere, drawn into its
+ * picture, or in the panel beside it. */
+export type LyricsPlace = 'off' | 'picture' | 'panel'
+
 export interface NowPlayingUi {
   lyricsOpen: boolean
+  /** What the lyrics button steps through; null where it only opens and
+   * closes the panel. */
+  lyricsPlace: LyricsPlace | null
+  /** Milkdrop is pointing at the lyrics button. */
+  lyricsHinted: boolean
   showVisualizer: boolean
   artworkHidden: boolean
 }
@@ -184,6 +210,8 @@ export interface NowPlayingSource {
   radio: NowPlayingRadio | null
   /** Seconds, kept current. */
   position: number
+  /** Whether the position is moving. */
+  playing: boolean
   /** The halo behind the artwork, a CSS background. */
   glowColor: string
   ambientStyle: Record<string, string>
@@ -237,7 +265,9 @@ export interface NowPlayingSource {
   /** The radio log's search, and its paging. */
   searchTitles(query: string): void
   loadOlderTitles(): void
-  setLyricsOpen(open: boolean): void
+  /** The lyrics button: to the next place, or the panel open or closed. */
+  switchLyrics(): void
+  milkdropLyricsHint(): void
   toggleVisualizer(): void
   toggleArtwork(): void
   cycleBackground(): void
@@ -258,6 +288,7 @@ export interface NowPlayingSource {
   autoplayEnabled(): boolean
   /** Host only: the current song's favourite. */
   toggleFavorite(): void
+  openSongMenu(): void
   /** Host only: hand the title log a made-up title (the debug button). */
   addDebugTitle(): void
 }

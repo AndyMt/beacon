@@ -2,6 +2,7 @@
 // page at a time, and keeping the copy chosen.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
@@ -110,6 +111,14 @@ function listing(groups: DuplicateGroup[], total = groups.length, apart = false)
   }
 }
 
+/** Answers as the API does, by kind and a page at a time. */
+function serve(groups: DuplicateGroup[], size = 50) {
+  vi.mocked(listDuplicates).mockImplementation(async ({ kind, offset = 0 }) => {
+    const found = groups.filter((g) => !kind || g.kind === kind)
+    return listing(found.slice(offset, offset + size), found.length)
+  })
+}
+
 function ownLibrary(id: number, name: string): OwnLibrary {
   return { id, name, folder: name, songs: 1, read: true, unavailable: false, users: [] }
 }
@@ -155,11 +164,12 @@ function button(wrapper: Wrapper, text: string) {
 }
 
 function keepButtons(wrapper: Wrapper) {
-  return wrapper.findAll('button').filter((b) => b.text().startsWith('Keep the selected one'))
+  return wrapper.findAll('button').filter((b) => b.text() === 'Keep only the selected one')
 }
 
 describe('DuplicatesSection', () => {
   beforeEach(() => {
+    setActivePinia(createPinia())
     vi.mocked(getDuplicateSearch).mockReset().mockResolvedValue(IDLE)
     vi.mocked(startDuplicateSearch).mockReset().mockResolvedValue(RUNNING)
     vi.mocked(stopDuplicateSearch).mockReset().mockResolvedValue(IDLE)
@@ -179,6 +189,19 @@ describe('DuplicatesSection', () => {
   afterEach(() => {
     mounted.splice(0).forEach((wrapper) => wrapper.unmount())
     vi.useRealTimers()
+  })
+
+  it('says which copy is damaged', async () => {
+    const one = group('g1')
+    one.songs[0]!.damaged = true
+    vi.mocked(listDuplicates).mockResolvedValue(listing([one]))
+    const { wrapper } = mountIt()
+    await flushPromises()
+    const damaged = wrapper
+      .findAll('.dupes__copy')
+      .filter((c) => c.text().includes(i18n.global.t('tools.duplicates.damaged')))
+    expect(damaged).toHaveLength(1)
+    expect(damaged[0]!.text()).toContain('B/g1.flac')
   })
 
   it('follows a search until it ends, then lists what it found', async () => {
@@ -214,7 +237,7 @@ describe('DuplicatesSection', () => {
     await flushPromises()
     await keepButtons(wrapper)[0]!.trigger('click')
     await flushPromises()
-    expect(resolveDuplicates).toHaveBeenLastCalledWith('g1', 'g1-a')
+    expect(resolveDuplicates).toHaveBeenLastCalledWith('g1', 'g1-a', expect.anything())
     // Where it was: nothing scrolled past is loaded again.
     expect(listDuplicates).toHaveBeenCalledTimes(1)
     expect(keepButtons(wrapper)).toHaveLength(1)
@@ -225,7 +248,7 @@ describe('DuplicatesSection', () => {
     await other.setValue(true)
     await keepButtons(wrapper)[0]!.trigger('click')
     await flushPromises()
-    expect(resolveDuplicates).toHaveBeenLastCalledWith('g2', 'g2-b')
+    expect(resolveDuplicates).toHaveBeenLastCalledWith('g2', 'g2-b', expect.anything())
   })
 
   it('marks the suggested copy', async () => {
@@ -344,8 +367,7 @@ describe('DuplicatesSection', () => {
   })
 
   it.each([
-    ['busy', 'scan or measuring is running'],
-    ['running', 'search is running'],
+    ['changed', 'changed since the last scan'],
     ['move_failed', 'could not be moved'],
   ])('says why when refused with %s', async (key, text) => {
     vi.mocked(resolveDuplicates).mockRejectedValueOnce(new ConnectApiError(key, { detail: key }))
@@ -359,10 +381,11 @@ describe('DuplicatesSection', () => {
     )
   })
 
-  it('lists again without a word when the copy chosen went elsewhere', async () => {
-    vi.mocked(resolveDuplicates).mockRejectedValueOnce(
-      new ConnectApiError('not_in_group', { detail: 'not_in_group' }),
-    )
+  it.each([
+    ['the copy chosen went elsewhere', 'not_in_group'],
+    ['the libraries are kept apart by now', 'libraries_apart'],
+  ])('lists again without a word when %s', async (_, key) => {
+    vi.mocked(resolveDuplicates).mockRejectedValueOnce(new ConnectApiError(key, { detail: key }))
     const { wrapper, emit } = mountIt()
     await flushPromises()
     await keepButtons(wrapper)[0]!.trigger('click')
@@ -401,8 +424,26 @@ describe('DuplicatesSection', () => {
     expect(wrapper.text()).not.toContain('B/old.flac')
   })
 
+  it('says whether nothing was found at all, or only nothing of what is asked for', async () => {
+    vi.mocked(listDuplicates).mockResolvedValue(listing([]))
+    const { wrapper } = mountIt()
+    await flushPromises()
+    expect(wrapper.text()).toContain('No duplicates')
+    expect(wrapper.find('.dupes__words').exists()).toBe(false)
+
+    vi.mocked(listDuplicates).mockResolvedValue(listing([group('g1')]))
+    const found = mountIt().wrapper
+    await flushPromises()
+    vi.mocked(listDuplicates).mockResolvedValue(listing([]))
+    await button(found, 'Same file').trigger('click')
+    await flushPromises()
+    expect(found.text()).toContain('No duplicates match this')
+    // The way back to all of them.
+    expect(found.find('.dupes__words').exists()).toBe(true)
+  })
+
   function apartButtons(wrapper: Wrapper) {
-    return wrapper.findAll('button').filter((b) => b.text() === 'Not duplicates')
+    return wrapper.findAll('button').filter((b) => b.text() === 'Keep both')
   }
 
   it('keeps a group apart, nothing moved', async () => {
@@ -430,7 +471,7 @@ describe('DuplicatesSection', () => {
   })
 
   it('offers the groups kept apart back only while there are any, with a search', async () => {
-    const again = 'Search again with the groups kept apart'
+    const again = 'Include duplicates kept on purpose again'
     const { wrapper } = mountIt()
     await flushPromises()
     expect(() => button(wrapper, again)).toThrow()
@@ -470,9 +511,7 @@ describe('DuplicatesSection', () => {
   })
 
   it('accepts every group the filter shows, the pick made or the suggestion, after asking', async () => {
-    vi.mocked(listDuplicates).mockImplementation(async (f) =>
-      f.offset ? listing([group('g3')], 3) : listing([group('g1'), group('g2')], 3),
-    )
+    serve([group('g1'), group('g2'), group('g3')], 2)
     vi.mocked(resolveDuplicates)
       .mockResolvedValueOnce({ kept: copy('x', 'x'), moved: [] })
       .mockRejectedValueOnce(new ConnectApiError('changed', { detail: 'changed' }))
@@ -492,7 +531,7 @@ describe('DuplicatesSection', () => {
     await confirm.trigger('click')
     await flushPromises()
 
-    expect(vi.mocked(resolveDuplicates).mock.calls).toEqual([
+    expect(vi.mocked(resolveDuplicates).mock.calls.map(([id, keep]) => [id, keep])).toEqual([
       ['g1', 'g1-b'],
       ['g2', 'g2-a'],
       ['g3', 'g3-a'],
@@ -503,8 +542,83 @@ describe('DuplicatesSection', () => {
     )
   })
 
-  it('stops accepting when a scan starts', async () => {
-    vi.mocked(resolveDuplicates).mockRejectedValue(new ConnectApiError('busy', { detail: 'busy' }))
+  it('accepts songs that only sound alike too, and says that they keep their tags', async () => {
+    const alike = (id: string): DuplicateGroup => ({ ...group(id), kind: 'sound' })
+    serve([group('g1'), alike('g2'), alike('g3')])
+    const { wrapper } = mountIt()
+    await flushPromises()
+    const radios = wrapper.findAll('input[type="radio"]')
+    await radios.find((r) => (r.element as HTMLInputElement).value === 'g3-b')!.setValue(true)
+    await button(wrapper, 'Accept all suggestions').trigger('click')
+    await flushPromises()
+    expect(document.body.textContent + wrapper.text()).toContain(
+      i18n.global.t('tools.duplicates.acceptAllSound'),
+    )
+    await wrapper
+      .findAllComponents({ name: 'VBtn' })
+      .filter((b) => b.text() === 'Accept all suggestions')
+      .at(-1)!
+      .trigger('click')
+    await flushPromises()
+    expect(vi.mocked(resolveDuplicates).mock.calls.map(([id, keep]) => [id, keep])).toEqual([
+      ['g1', 'g1-a'],
+      ['g2', 'g2-a'],
+      ['g3', 'g3-b'],
+    ])
+  })
+
+  it('accepts only the kinds left ticked', async () => {
+    serve([{ ...group('g1'), kind: 'sound' }, group('g2'), { ...group('g3'), kind: 'exact' }])
+    const { wrapper } = mountIt()
+    await flushPromises()
+    await button(wrapper, 'Accept all suggestions').trigger('click')
+    await flushPromises()
+    const rows = [...document.body.querySelectorAll<HTMLElement>('.ask-dialog__option')]
+    const label = (kind: string) => i18n.global.t(`tools.duplicates.kindShort.${kind}`)
+    // None for a kind there is nothing of.
+    expect(rows.some((r) => r.textContent!.includes(label('audio')))).toBe(false)
+    rows
+      .find((r) => r.textContent!.includes(label('sound')))!
+      .querySelector('input')!
+      .click()
+    await flushPromises()
+    await wrapper
+      .findAllComponents({ name: 'VBtn' })
+      .filter((b) => b.text() === 'Accept all suggestions')
+      .at(-1)!
+      .trigger('click')
+    await flushPromises()
+    expect(vi.mocked(resolveDuplicates).mock.calls.map(([id, keep]) => [id, keep])).toEqual([
+      ['g3', 'g3-a'],
+      ['g2', 'g2-a'],
+    ])
+  })
+
+  it('names each copy that only sounds alike, and leads to its tags', async () => {
+    const alike: DuplicateGroup = { ...group('g1'), kind: 'sound' }
+    alike.songs[0] = { ...alike.songs[0]!, title: 'Wrong Name', albumId: 'al-b', misnamed: true }
+    vi.mocked(listDuplicates).mockResolvedValue(listing([alike, group('g2')]))
+    const { wrapper } = mountIt()
+    await flushPromises()
+    const copies = wrapper.findAll('.dupes__copy')
+    expect(copies[0]!.text()).toContain('Artist – Wrong Name')
+    expect(copies[0]!.text()).toContain(i18n.global.t('tools.duplicates.misnamed'))
+    expect(copies[1]!.text()).not.toContain(i18n.global.t('tools.duplicates.misnamed'))
+    const links = wrapper
+      .findAllComponents({ name: 'VBtn' })
+      .map((b) => b.props('to') as unknown)
+      .filter(Boolean)
+    expect(links).toEqual([
+      { name: 'tag-album', params: { id: 'al-b' } },
+      { name: 'tag-album', params: { id: 'al' } },
+    ])
+  })
+
+  it('stops accepting when it is called off while it waits', async () => {
+    serve([group('g1'), group('g2')])
+    vi.mocked(resolveDuplicates).mockRejectedValue(
+      new ConnectApiError('x', { detail: 'cancelled' }),
+    )
     const { wrapper } = mountIt()
     await flushPromises()
     await button(wrapper, 'Accept all suggestions').trigger('click')
@@ -515,6 +629,33 @@ describe('DuplicatesSection', () => {
       .at(-1)!
       .trigger('click')
     await flushPromises()
+    expect(resolveDuplicates).toHaveBeenCalledTimes(1)
+  })
+
+  it('calls off the one that waits when accepting is stopped', async () => {
+    serve([group('g1'), group('g2')])
+    let signal: AbortSignal
+    vi.mocked(resolveDuplicates).mockImplementation((_id, _keep, turn) => {
+      signal = turn.signal
+      return new Promise((_, reject) =>
+        turn.signal.addEventListener('abort', () =>
+          reject(new ConnectApiError('x', { detail: 'cancelled' })),
+        ),
+      )
+    })
+    const { wrapper } = mountIt()
+    await flushPromises()
+    await button(wrapper, 'Accept all suggestions').trigger('click')
+    await flushPromises()
+    await wrapper
+      .findAllComponents({ name: 'VBtn' })
+      .filter((b) => b.text() === 'Accept all suggestions')
+      .at(-1)!
+      .trigger('click')
+    await flushPromises()
+    await button(wrapper, i18n.global.t('tools.duplicates.acceptAllStop')).trigger('click')
+    await flushPromises()
+    expect(signal!.aborted).toBe(true)
     expect(resolveDuplicates).toHaveBeenCalledTimes(1)
   })
 
@@ -533,10 +674,10 @@ describe('DuplicatesSection', () => {
       expect(wrapper.text()).toContain('Searched in Kids')
       await button(wrapper, 'Search again').trigger('click')
       await flushPromises()
-      expect(startDuplicateSearch).toHaveBeenLastCalledWith({ libraries: [2], within: false })
+      expect(startDuplicateSearch).toHaveBeenLastCalledWith([2])
     })
 
-    it('searches every library as all of them, within each when asked', async () => {
+    it('searches every library as all of them, and says each was on its own', async () => {
       vi.mocked(listDuplicates).mockResolvedValue({
         ...listing([group('g1')]),
         scope: { libraries: [], within: true, all: true },
@@ -546,7 +687,18 @@ describe('DuplicatesSection', () => {
       expect(wrapper.text()).toContain('each library on its own')
       await button(wrapper, 'Search again').trigger('click')
       await flushPromises()
-      expect(startDuplicateSearch).toHaveBeenLastCalledWith({ libraries: [], within: true })
+      expect(startDuplicateSearch).toHaveBeenLastCalledWith([])
+    })
+
+    it('says that the last search has some only across libraries', async () => {
+      const { wrapper } = mountIt()
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('kept apart since')
+      wrapper.unmount()
+      vi.mocked(listDuplicates).mockResolvedValue({ ...listing([]), hidden: true })
+      const { wrapper: other } = mountIt()
+      await flushPromises()
+      expect(other.text()).toContain('kept apart since')
     })
 
     it('lists the groups of one library when filtered', async () => {
@@ -560,7 +712,7 @@ describe('DuplicatesSection', () => {
     it('says whose reach the copy kept is out of, and leaves it out of accepting all', async () => {
       const far = group('g1')
       far.songs[1]!.losingIfKept = ['ann']
-      vi.mocked(listDuplicates).mockResolvedValue(listing([far, group('g2')]))
+      serve([far, group('g2')])
       const { wrapper, emit } = mountIt()
       await flushPromises()
       expect(wrapper.text()).toContain('Not visible to ann')
@@ -572,7 +724,7 @@ describe('DuplicatesSection', () => {
       confirm.click()
       await flushPromises()
       expect(resolveDuplicates).toHaveBeenCalledTimes(1)
-      expect(resolveDuplicates).toHaveBeenCalledWith('g2', 'g2-a')
+      expect(resolveDuplicates).toHaveBeenCalledWith('g2', 'g2-a', expect.anything())
       expect(emit).toHaveBeenCalledWith(
         'toast',
         expect.objectContaining({ message: expect.stringContaining('One group left to decide') }),
@@ -587,7 +739,7 @@ describe('DuplicatesSection', () => {
       expect(start.attributes('disabled')).toBeUndefined()
       await start.trigger('click')
       await flushPromises()
-      expect(startDuplicateSearch).toHaveBeenLastCalledWith({ libraries: [], within: false })
+      expect(startDuplicateSearch).toHaveBeenLastCalledWith([])
     })
 
     it('does not take libraries gone since for every library', async () => {
@@ -601,27 +753,11 @@ describe('DuplicatesSection', () => {
       expect(button(wrapper, 'Search again').attributes('disabled')).toBeDefined()
     })
 
-    it('drops searching within once a single library is left', async () => {
-      vi.mocked(listDuplicates).mockResolvedValue({
-        ...listing([group('g1')]),
-        scope: { libraries: [], within: true, all: true },
-      })
-      const { wrapper } = mountIt()
-      await flushPromises()
-      const vm = wrapper.vm as unknown as { picked: number[]; within: boolean }
-      vm.picked = [1]
-      await flushPromises()
-      expect(vm.within).toBe(false)
-      vm.picked = [1, 2]
-      await flushPromises()
-      expect(vm.within).toBe(false)
-    })
-
     it('warns about the copy picked, and accepting all leaves it then', async () => {
       const far = group('g1')
       // The suggested copy is in reach; the other one is not.
       far.songs[0]!.losingIfKept = ['ann']
-      vi.mocked(listDuplicates).mockResolvedValue(listing([far]))
+      serve([far])
       const { wrapper, emit } = mountIt()
       await flushPromises()
       expect(wrapper.text()).not.toContain('Not visible to ann')
@@ -645,9 +781,7 @@ describe('DuplicatesSection', () => {
     it('leaves out groups out of reach on every page when accepting all', async () => {
       const far = group('g1')
       far.songs[1]!.losingIfKept = ['ann']
-      vi.mocked(listDuplicates).mockImplementation(async ({ offset }) =>
-        offset ? listing([group('g2')], 2) : listing([far], 2),
-      )
+      serve([far, group('g2')], 1)
       const { wrapper } = mountIt()
       await flushPromises()
       await button(wrapper, 'Accept all suggestions').trigger('click')
@@ -658,7 +792,7 @@ describe('DuplicatesSection', () => {
       confirm.click()
       await flushPromises()
       expect(resolveDuplicates).toHaveBeenCalledTimes(1)
-      expect(resolveDuplicates).toHaveBeenCalledWith('g2', 'g2-a')
+      expect(resolveDuplicates).toHaveBeenCalledWith('g2', 'g2-a', expect.anything())
     })
   })
 })

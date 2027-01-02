@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,16 +16,22 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mihaitom/beacon/library/internal/artwork"
 	"github.com/mihaitom/beacon/library/internal/duplicates"
+	"github.com/mihaitom/beacon/library/internal/importing"
 	"github.com/mihaitom/beacon/library/internal/measure"
 	"github.com/mihaitom/beacon/library/internal/scanner"
+	"github.com/mihaitom/beacon/library/internal/sorting"
+	"github.com/mihaitom/beacon/library/internal/soundcheck"
 	"github.com/mihaitom/beacon/library/internal/store"
 	"github.com/mihaitom/beacon/library/internal/subsonic"
+	"github.com/mihaitom/beacon/library/internal/tagbulk"
+	"github.com/mihaitom/beacon/library/internal/tagging"
 	"github.com/mihaitom/beacon/library/internal/takein"
 	"github.com/mihaitom/beacon/library/internal/testmusic"
 	"github.com/mihaitom/beacon/library/internal/trash"
@@ -50,14 +57,42 @@ type env struct {
 	// lies outside it, so a new one never overlaps that.
 	music string
 	scan  func() error
-	busy  *atomic.Bool
+	// scanning says whether the scanner is taken, by a tag change too.
+	scanning func() bool
+	busy     *atomic.Bool
 	// scans counts the scans the API asked for.
 	scans *atomic.Int32
 	dupes *duplicates.Job
 	own   *Server
 	// takeIn is never run: what is queued stays waiting.
 	takeIn *takein.Job
+	// inbox is the import folder, looked at once a test runs imports.
+	inbox   string
+	imports *importing.Job
 }
+
+// preparedDB is a database with its tables and the two accounts, made once
+// per test run: the migrations and the password hashes took more than half of
+// every test, and each new migration made that longer.
+var preparedDB = sync.OnceValues(func() ([]byte, error) {
+	dir, err := os.MkdirTemp("", "apitest-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	ctx, path := context.Background(), filepath.Join(dir, "library.db")
+	st, err := store.Open(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	_, adminErr := st.EnsureUser(ctx, admin, adminAccountPw, true)
+	_, memberErr := st.EnsureUser(ctx, member, memberAccountPw, false)
+	// Closed before it is read: that brings everything into the one file.
+	if err := errors.Join(adminErr, memberErr, st.Close()); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+})
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
@@ -65,7 +100,15 @@ func newEnv(t *testing.T) *env {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	root := t.TempDir()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "library.db"))
+	db, err := preparedDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "library.db")
+	if err := os.WriteFile(dbPath, db, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +119,7 @@ func newEnv(t *testing.T) *env {
 	if _, err := st.EnsureLibrary(ctx, "Music", root); err != nil {
 		t.Fatal(err)
 	}
+	// Both are there already; this gives them the library.
 	a, err := st.EnsureUser(ctx, admin, adminAccountPw, true)
 	if err != nil {
 		t.Fatal(err)
@@ -101,10 +145,16 @@ func newEnv(t *testing.T) *env {
 	// Room for anything, however full the disk the tests run on is.
 	taking := takein.New(st, refusingServer{}, func() {}, log).
 		WithFree(func(string) (uint64, error) { return 1 << 40, nil })
-	own := New(ctx, sub, st, job, "test", log).WithDuplicates(dupes).WithTrash(trash.New(st, log)).WithTakeIn(taking).WithScrobbling(fakeTokens{}).WithSetup(Setup{
+	tagJob := tagging.New(st, sc, t.TempDir(), log)
+	inbox := t.TempDir()
+	imports := importing.New(inbox, st, tagJob, nil, func() {}, func() time.Time { return sc.Status().LastScan }, log)
+	bulk := tagbulk.New(st, tagJob, musicbrainz{}, log)
+	own := New(ctx, sub, st, job, "test", log).WithDuplicates(dupes).WithTrash(trash.New(st, log)).WithTakeIn(taking).WithTagging(tagJob).WithTagBulk(bulk).WithSorting(sorting.New(st, tagJob, sorting.Connect{Connect: importing.NewConnect("http://127.0.0.1:1", "")}, log)).WithSoundCheck(soundcheck.New(st, importing.NewConnect("http://127.0.0.1:1", ""), log)).WithImport(imports).WithScrobbling(fakeTokens{}).WithSetup(Setup{
 		MusicRoot:   music,
 		StartScan:   func() { scans.Add(1) },
 		Unavailable: sc.Unavailable,
+		Scanning:    func() bool { return busy.Load() || sc.Status().Scanning },
+		Scans:       sc.Tasks,
 		WhileIdle: func(f func() error) error {
 			if busy.Load() {
 				return scanner.ErrBusy
@@ -119,7 +169,7 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(srv.Close)
 
 	e := &env{t: t, srv: srv, store: st, root: root, music: music, own: own,
-		scan: func() error { return sc.Run(ctx) }, busy: busy, scans: scans, dupes: dupes, takeIn: taking}
+		scan: func() error { return sc.Run(ctx) }, scanning: func() bool { return sc.WhileIdle(ctx, func() error { return nil }) != nil }, busy: busy, scans: scans, dupes: dupes, takeIn: taking, inbox: inbox, imports: imports}
 	e.song("A/1.mp3")
 	if err := sc.Run(ctx); err != nil {
 		t.Fatal(err)
@@ -292,6 +342,9 @@ func TestEveryRouteSaysWhoMayCallIt(t *testing.T) {
 		"GET /duplicates/search":       {adminOnly, fixed("/duplicates/search", "")},
 		"POST /duplicates/search":      {adminOnly, fixed("/duplicates/search", "")},
 		"POST /duplicates/search/stop": {adminOnly, fixed("/duplicates/search/stop", "")},
+		"POST /duplicates/keep": {adminOnly, func(e *env) (string, string) {
+			return "/duplicates/keep", `{"keep": "` + e.presentSong() + `", "drop": "` + e.songID(e.song("B/other.mp3")) + `"}`
+		}},
 		"POST /duplicates/{id}/resolve": {adminOnly, func(e *env) (string, string) {
 			group, keep := e.duplicatePair()
 			return "/duplicates/" + group + "/resolve", `{"keep": "` + keep + `"}`
@@ -302,6 +355,86 @@ func TestEveryRouteSaysWhoMayCallIt(t *testing.T) {
 		}},
 		"DELETE /duplicates/apart":    {adminOnly, fixed("/duplicates/apart", "")},
 		"GET /duplicates/resolutions": {adminOnly, fixed("/duplicates/resolutions", "")},
+		"POST /tagging/read": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/read", `{"songs": ["` + e.presentSong() + `"]}`
+		}},
+		"POST /tagging/preview": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/preview", e.tagBody("TITLE")
+		}},
+		"POST /tagging/save": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/save", e.tagBody("saved " + store.NewID())
+		}},
+		"POST /tagging/paths/example": {adminOnly, fixed("/tagging/paths/example", `{"pattern": "{title}"}`)},
+		"POST /tagging/paths/preview": {adminOnly, fixed("/tagging/paths/preview", `{"library": 1}`)},
+		"POST /tagging/paths/rename": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/paths/rename", e.pathsBody()
+		}},
+		"POST /tagging/covers":           {adminOnly, fixed("/tagging/covers", onePixel)},
+		"POST /tagging/fingerprints":     {adminOnly, fixed("/tagging/fingerprints", `{"songs": ["nothing"]}`)},
+		"POST /tagging/sounds":           {adminOnly, fixed("/tagging/sounds", `{"songs": []}`)},
+		"POST /tagging/editions":         {adminOnly, fixed("/tagging/editions", `{"releases": []}`)},
+		"POST /tagging/libraries":        {adminOnly, fixed("/tagging/libraries", `{"songs": []}`)},
+		"POST /tagging/editions/songs":   {adminOnly, fixed("/tagging/editions/songs", `{"release": "none"}`)},
+		"POST /tagging/heard":            {adminOnly, fixed("/tagging/heard", `{"songs": []}`)},
+		"GET /tagging/albums":            {adminOnly, fixed("/tagging/albums", "")},
+		"GET /tagging/steps":             {adminOnly, fixed("/tagging/steps", "")},
+		"POST /tagging/steps":            {adminOnly, fixed("/tagging/steps", `{"through": true}`)},
+		"POST /tagging/steps/leave":      {adminOnly, fixed("/tagging/steps/leave", `{"step": "sound", "id": "none", "leave": true}`)},
+		"GET /tagging/steps/artists":     {adminOnly, fixed("/tagging/steps/artists", "")},
+		"GET /tagging/steps/{step}/left": {adminOnly, fixed("/tagging/steps/tags/left", "")},
+		"GET /tagging/steps/versions":    {adminOnly, fixed("/tagging/steps/versions", "")},
+		"GET /tagging/changes":           {adminOnly, fixed("/tagging/changes", "")},
+		"GET /tagging/changes/{id}": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/changes/" + e.savedTags("seen "+store.NewID()), ""
+		}},
+		"DELETE /tagging/calls/{id}": {adminOnly, fixed("/tagging/calls/never-made", "")},
+		"GET /tagging/changes/{id}/files": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/changes/" + e.savedTags("listed "+store.NewID()) + "/files", ""
+		}},
+		"GET /tagging/paths/plans/{list}": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/paths/plans/" + e.own.plans.keep(tagging.PathPlan{Token: "seen"}), ""
+		}},
+		"POST /tagging/changes/{id}/undo": {adminOnly, func(e *env) (string, string) {
+			return "/tagging/changes/" + e.savedTags("undone "+store.NewID()) + "/undo", `{}`
+		}},
+		"GET /tagging/bulk":             {adminOnly, fixed("/tagging/bulk", "")},
+		"DELETE /tagging/bulk":          {adminOnly, fixed("/tagging/bulk", "")},
+		"POST /tagging/bulk/search":     {adminOnly, fixed("/tagging/bulk/search", `{"q": "A"}`)},
+		"POST /tagging/bulk/stop":       {adminOnly, fixed("/tagging/bulk/stop", "")},
+		"POST /tagging/bulk/resume":     {adminOnly, fixed("/tagging/bulk/resume", "")},
+		"POST /tagging/bulk/write":      {adminOnly, fixed("/tagging/bulk/write", `{"albums": [], "mode": "missing"}`)},
+		"POST /tagging/bulk/undo":       {adminOnly, fixed("/tagging/bulk/undo", "")},
+		"POST /tagging/bulk/hardlinks":  {adminOnly, fixed("/tagging/bulk/hardlinks", `{"on": false}`)},
+		"POST /tagging/bulk/done":       {adminOnly, fixed("/tagging/bulk/done", `{"albums": []}`)},
+		"POST /tagging/bulk/split":      {adminOnly, func(e *env) (string, string) { return "/tagging/bulk/split", `{"album": "` + e.partsChosen() + `"}` }},
+		"GET /tagging/bulk/albums/{id}": {adminOnly, fixed("/tagging/bulk/albums/x", "")},
+		"GET /sound-check":              {adminOnly, fixed("/sound-check", "")},
+		"GET /sound-check/songs":        {adminOnly, fixed("/sound-check/songs", "")},
+		"POST /sound-check/start":       {adminOnly, fixed("/sound-check/start", `{"again": false}`)},
+		"POST /sound-check/stop":        {adminOnly, fixed("/sound-check/stop", "")},
+		"POST /sound-check/choose":      {adminOnly, fixed("/sound-check/choose", `{"song": "x", "choice": null}`)},
+		"GET /tasks":                    {adminOnly, fixed("/tasks", "")},
+		"GET /sorting":                  {adminOnly, fixed("/sorting", "")},
+		"DELETE /sorting":               {adminOnly, fixed("/sorting", "")},
+		"POST /sorting/start": {adminOnly, func(e *env) (string, string) {
+			return "/sorting/start", `{"artist": "` + e.anArtist() + `", "options": {}}`
+		}},
+		"POST /sorting/options":    {adminOnly, fixed("/sorting/options", `{}`)},
+		"POST /sorting/choose":     {adminOnly, fixed("/sorting/choose", `{"songs": [], "choice": "skip"}`)},
+		"POST /sorting/stop":       {adminOnly, fixed("/sorting/stop", "")},
+		"POST /sorting/resume":     {adminOnly, fixed("/sorting/resume", "")},
+		"POST /sorting/write":      {adminOnly, fixed("/sorting/write", "")},
+		"POST /sorting/undo":       {adminOnly, fixed("/sorting/undo", "")},
+		"POST /sound-check/accept": {adminOnly, fixed("/sound-check/accept", `{"songs": ["x"], "accepted": true}`)},
+
+		"GET /import":                  {adminOnly, fixed("/import", "")},
+		"GET /import/albums/{id}":      {adminOnly, func(e *env) (string, string) { return "/import/albums/" + e.arriving(), "" }},
+		"GET /import/songs/{id}/audio": {adminOnly, func(e *env) (string, string) { return "/import/songs/" + e.arrivingSong() + "/audio", "" }},
+		"POST /import/take":            {adminOnly, fixed("/import/take", `{"albums": [{"id": "x", "library": 1}]}`)},
+		"POST /import/stop":            {adminOnly, fixed("/import/stop", "")},
+		"POST /import/join":            {adminOnly, func(e *env) (string, string) { return "/import/join", e.twoParts(false) }},
+		"POST /import/apart":           {adminOnly, func(e *env) (string, string) { return "/import/apart", e.twoParts(false) }},
+		"POST /import/split":           {adminOnly, func(e *env) (string, string) { return "/import/split", e.twoParts(true) }},
 		"POST /take-in": {adminOnly, func(e *env) (string, string) {
 			return "/take-in", e.takeInBody("x")
 		}},
@@ -400,6 +533,8 @@ func TestEveryRouteSaysWhoMayCallIt(t *testing.T) {
 				t.Errorf("admin: %d %v", code, out)
 			}
 		})
+		// Measuring every song the routes before it made takes long.
+		e.own.measure.Stop()
 		e.waitIdle()
 	}
 	for _, path := range []string{"/nothing", "/users/x/y"} {
@@ -412,13 +547,25 @@ func TestEveryRouteSaysWhoMayCallIt(t *testing.T) {
 	}
 }
 
+func (e *env) anArtist() string {
+	e.t.Helper()
+	all, err := e.store.Artists(context.Background(), store.Libraries{1})
+	if err != nil || len(all) == 0 {
+		e.t.Fatal("no artist", err)
+	}
+	return all[0].ID
+}
+
 func (e *env) waitIdle() map[string]any {
 	e.t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		_, st := e.do("GET", "/measure", credentials(admin, adminPw), "")
-		if (st["running"] == false && !e.dupes.Status().Running) || time.Now().After(deadline) {
+		if st["running"] == false && !e.dupes.Status().Running && !e.scanning() {
 			return st
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("still busy: %v", st)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

@@ -18,7 +18,7 @@
       <v-card-text>
         <!-- Step 1: what to fetch. Stays mounted behind the result list so
          - going back doesn't lose what was typed. -->
-        <div v-if="step === 'form'" class="form">
+        <div v-show="step === 'form'" class="form">
           <segmented-control
             v-model="source"
             :options="providerOptions"
@@ -46,6 +46,15 @@
               :loading="deezerGenresLoading"
               persistent-hint
               variant="solo-filled"
+            />
+            <!-- An autocomplete, not a select: some 160 countries. -->
+            <v-autocomplete
+              v-else-if="source === 'appleMusic'"
+              v-model="chartCountryValue"
+              :items="countryItems"
+              :label="$t('appleMusic.country')"
+              variant="solo-filled"
+              hide-details
             />
             <!-- ListenBrainz has sitewide charts but no per-country ones,
              - so a range is the only thing to pick. -->
@@ -83,7 +92,7 @@
           <!-- A search box that starts out listing Deezer's popular
            - playlists, and takes a pasted Deezer link as well as a name. -->
           <v-autocomplete
-            v-if="op === 'playlist'"
+            v-if="source === 'deezer' && op === 'playlist'"
             v-model="deezerPlaylist"
             :search="playlistQuery"
             :items="playlistOptions"
@@ -119,6 +128,17 @@
               </v-list-item>
             </template>
           </v-autocomplete>
+
+          <listenbrainz-playlist-picker
+            v-if="source === 'listenbrainz' && op === 'playlist'"
+            v-model="lbFoundPlaylist"
+          />
+          <listenbrainz-playlist-picker
+            v-if="source === 'listenbrainz' && op === 'mine'"
+            v-model="lbMyPlaylist"
+            v-model:username="username"
+            mine
+          />
 
           <!-- The seed is picked from the library rather than typed, so
            - what the service is asked about is always a song this server
@@ -191,12 +211,12 @@
           <div v-if="showLimit" class="limit">
             <div class="limit__head">
               <span class="eyebrow-label">{{ $t('builder.limit') }}</span>
-              <span class="limit__value">{{ limit }}</span>
+              <span class="limit__value">{{ shownLimit }}</span>
             </div>
             <v-slider
-              v-model="limit"
+              v-model="shownLimit"
               :min="10"
-              :max="200"
+              :max="limitMax"
               :step="10"
               color="primary"
               hide-details
@@ -209,7 +229,7 @@
         </div>
 
         <!-- Step 2: what the library turned out to have. -->
-        <div v-else class="result">
+        <div v-if="step === 'result'" class="result">
           <div v-if="busy" class="progress">
             <p class="progress__label text-medium-emphasis">{{ progressLabel }}</p>
             <v-progress-linear
@@ -451,12 +471,12 @@ import { useLibraryStore } from '@/stores/library'
 import CoverArt from './CoverArt.vue'
 import SongContextMenu from './SongContextMenu.vue'
 import LibrarySongPicker from './LibrarySongPicker.vue'
+import ListenbrainzPlaylistPicker from './ListenbrainzPlaylistPicker.vue'
 import { serverOf } from '@/services/serverIds'
-import { ConnectApiError } from '@/services/connect/http'
 import { useListenbrainzStore } from '@/stores/listenbrainz'
 import { useAudioMuseStore } from '@/stores/audiomuse'
 import { getSonicMoods, getSonicThemes } from '@/services/connect/audiomuse'
-import { MOODS } from '@/composables/sonicHomeShelves'
+import { MOODS } from '@/services/library/sonicHome'
 import SegmentedControl, { type SegmentedOption } from '@/components/SegmentedControl.vue'
 import {
   getDeezerGenres,
@@ -468,7 +488,7 @@ import { getLocale } from '@/i18n'
 import { findPreview } from '@/services/connect/previews'
 import { previewSong } from '@/services/playback/preview'
 import { previewHeardByGuests } from '@/services/playback/previewAvailability'
-import type { ListenbrainzPeriod } from '@/services/connect/listenbrainz'
+import type { ListenbrainzPeriod, ListenbrainzPlaylist } from '@/services/connect/listenbrainz'
 import { matchedSongs, playlistSongIds, type ResolvedTrack } from '@/services/library/trackMatcher'
 import {
   GENRE_SUGGESTIONS,
@@ -476,20 +496,28 @@ import {
   PROVIDER_NAMES,
   canSearch,
   defaultName,
+  isPlaylistOp,
   loadProvider,
+  maxLimit,
   opsFor,
   runBuilderSearch,
   saveProvider,
+  serviceMessage,
   type BuilderOp,
   type BuilderQuery,
   type BuilderSource,
 } from '@/services/library/playlistBuilder'
+import {
+  chartCountries,
+  loadChartCountry,
+  saveChartCountry,
+} from '@/services/library/chartCountries'
 import { usePlaybackStore } from '@/stores/playback'
 import type { Playlist, Song } from '@/types/library'
 import { copyToClipboard } from '@/services/clipboard'
 
 /**
- * Filling a new playlist from Deezer, ListenBrainz or AudioMuse: a chart, a
+ * Filling a new playlist from Deezer, ListenBrainz, Apple Music or AudioMuse: a chart, a
  * genre's top tracks, one artist's top tracks, or a listening history,
  * matched against what this library actually holds
  * (services/library/trackMatcher.ts).
@@ -501,7 +529,13 @@ import { copyToClipboard } from '@/services/clipboard'
  */
 export default {
   name: 'PlaylistBuilderDialog',
-  components: { CoverArt, LibrarySongPicker, SegmentedControl, SongContextMenu },
+  components: {
+    CoverArt,
+    LibrarySongPicker,
+    ListenbrainzPlaylistPicker,
+    SegmentedControl,
+    SongContextMenu,
+  },
   data() {
     return {
       GENRE_SUGGESTIONS,
@@ -519,6 +553,7 @@ export default {
       deezerGenre: 0,
       deezerGenres: [] as DeezerGenre[],
       deezerGenresLoading: false,
+      chartCountry: loadChartCountry(),
       tag: '',
       artist: '',
       // The seed of an AudioMuse "similar" run, or where a path
@@ -546,6 +581,10 @@ export default {
       previewLoadingIndex: -1,
       /** Rows Deezer has no preview for, so their button says so. */
       noPreview: [] as number[],
+      // One each, so that switching between the two does not send a pick
+      // that is not on screen.
+      lbFoundPlaylist: null as ListenbrainzPlaylist | null,
+      lbMyPlaylist: null as ListenbrainzPlaylist | null,
       username: '',
       lbPeriod: 'month' as ListenbrainzPeriod,
       limit: 50,
@@ -582,6 +621,32 @@ export default {
         this.tag = value ?? ''
       },
     },
+    /** Emptying the field's text hands back `null`, like the comboboxes. */
+    chartCountryValue: {
+      get(): string {
+        return this.chartCountry
+      },
+      set(value: string | null) {
+        this.chartCountry = value ?? ''
+        if (value) saveChartCountry(value)
+      },
+    },
+    countryItems(): { value: string; title: string }[] {
+      return chartCountries(getLocale(), this.$t)
+    },
+    limitMax(): number {
+      return maxLimit(this.source)
+    },
+    /** What was picked, as far as the service goes. The pick itself stays,
+     * for switching back. */
+    shownLimit: {
+      get(): number {
+        return Math.min(this.limit, this.limitMax)
+      },
+      set(value: number) {
+        this.limit = value
+      },
+    },
     deezerStore() {
       return useDeezerStore()
     },
@@ -597,7 +662,7 @@ export default {
       return this.source === 'audiomuse'
     },
     showLimit(): boolean {
-      return this.op !== 'playlist'
+      return !isPlaylistOp(this.op)
     },
     moodItems(): { title: string; value: string }[] {
       return MOODS.filter((mood) => this.sonicMoods.includes(mood)).map((mood) => ({
@@ -642,7 +707,7 @@ export default {
     /** Deezer and AudioMuse only while they answer - without them every query
      * could only fail. */
     providerOptions(): SegmentedOption[] {
-      const sources: BuilderSource[] = ['listenbrainz']
+      const sources: BuilderSource[] = ['listenbrainz', 'appleMusic']
       if (this.deezerStore.available) sources.unshift('deezer')
       if (this.audiomuseStore.available) sources.push('audiomuse')
       return sources.map((value) => ({ title: PROVIDER_NAMES[value], value }))
@@ -665,9 +730,11 @@ export default {
       return {
         source: this.source,
         op: this.op,
-        limit: this.limit,
+        limit: this.shownLimit,
         deezerGenre: this.deezerGenre,
         deezerPlaylist: this.deezerPlaylist,
+        listenbrainzPlaylist: this.op === 'mine' ? this.lbMyPlaylist : this.lbFoundPlaylist,
+        chartCountry: this.chartCountry,
         tag: this.tag,
         artist: this.artist,
         username: this.username,
@@ -736,10 +803,8 @@ export default {
     },
   },
   watch: {
-    /** The picker is not empty before anything is typed: it opens on
-     * Deezer's popular playlists. */
-    op(op: BuilderOp) {
-      if (op === 'playlist' && !this.playlistOptions.length) void this.searchPlaylists()
+    op() {
+      this.showPopularPlaylists()
     },
     /** Switching service keeps what was typed but drops what the new one
      * cannot do, and brings in that service's own username. */
@@ -750,6 +815,7 @@ export default {
       }
       if (source === 'listenbrainz') this.username = this.listenbrainzStore.username
       if (source === 'deezer') void this.loadDeezerGenres()
+      this.showPopularPlaylists()
       if (source === 'audiomuse') void this.loadSonicLists()
       saveProvider(source)
     },
@@ -781,6 +847,8 @@ export default {
       this.seedSong = null
       this.pathEnd = null
       this.deezerPlaylist = null
+      this.lbFoundPlaylist = null
+      this.lbMyPlaylist = null
       this.playlistQuery = ''
       this.updateMode = 'append'
       this.username = this.source === 'listenbrainz' ? this.listenbrainzStore.username : ''
@@ -818,6 +886,12 @@ export default {
       } finally {
         this.deezerGenresLoading = false
       }
+    },
+
+    /** Deezer's playlist picker is not empty before anything is typed. */
+    showPopularPlaylists(): void {
+      if (this.source !== 'deezer' || this.op !== 'playlist') return
+      if (!this.playlistOptions.length) void this.searchPlaylists()
     },
 
     /** Same pattern as the song picker (LibrarySongPicker): typing over a picked playlist
@@ -878,17 +952,6 @@ export default {
       this.copyResetTimer = setTimeout(() => {
         this.copiedIndex = -1
       }, 2000)
-    },
-
-    /** The backend's own reason when it sent one (an unknown ListenBrainz
-     * username is the common case, and "User not found" says far more than
-     * a generic failure would), otherwise the caller's fallback. */
-    messageFor(error: unknown, fallback: string): string {
-      if (error instanceof ConnectApiError) {
-        const detail = (error.body as { detail?: unknown })?.detail
-        if (typeof detail === 'string' && detail) return detail
-      }
-      return fallback
     },
 
     async openSongMenu(song: Song, event: MouseEvent): Promise<void> {
@@ -974,9 +1037,9 @@ export default {
           return
         }
         this.resolved = resolved
-        this.playlistName = defaultName(this.query, this.$t, this.deezerGenres)
+        this.playlistName = defaultName(this.query, this.$t, this.deezerGenres, getLocale())
       } catch (error) {
-        this.error = this.messageFor(
+        this.error = serviceMessage(
           error,
           this.$t('builder.failed', { provider: this.providerName }),
         )
@@ -1003,7 +1066,7 @@ export default {
         }
         this.visible = false
       } catch (error) {
-        this.error = this.messageFor(error, this.$t('builder.createFailed'))
+        this.error = serviceMessage(error, this.$t('builder.createFailed'))
       } finally {
         this.creating = false
       }
@@ -1022,7 +1085,7 @@ export default {
         await usePlaybackStore().playSongList(songs, 0, false, songs.length > 1)
         this.visible = false
       } catch (error) {
-        this.error = this.messageFor(error, this.$t('builder.playFailed'))
+        this.error = serviceMessage(error, this.$t('builder.playFailed'))
       } finally {
         this.queueing = false
       }

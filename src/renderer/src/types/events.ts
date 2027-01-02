@@ -60,6 +60,25 @@ export type AppEvents = {
   // Songs went into the trash, these and all of these albums': song
   // tables take them out at once, the tools page's list reloads.
   songsDeleted: { songs: string[]; albums: string[] }
+  // Asks to move files of Beacon's own library to where its pattern puts
+  // them (RenameDialog.vue, mounted once in App.vue): a whole library's or
+  // albums'. name is what the dialog and the history call them.
+  // With pattern the dialog shows it, and where to change it.
+  renameFiles: { library?: number; albums?: string[]; name: string; pattern?: string }
+  // Tags were written or taken back, or files renamed, and the library's answers changed:
+  // whatever shows songs reads them again. Both lists empty means it is not
+  // known which ones (an undo from the tools page). Album and artist ids
+  // may have changed with it.
+  tagsChanged: { songs: string[]; albums: string[] }
+  // Duplicates were searched, decided on or kept apart in another place than
+  // the list of them: that list and the steps read them again.
+  duplicatesChanged: void
+  // Something was asked of Beacon's own library that may have begun a job
+  // there: the list of what it is working on looks at once (stores/tasks.ts).
+  ownLibraryAsked: void
+  // An album was left as it is, or brought back: the albums lacking something
+  // are other ones.
+  albumsLeft: void
   // Puts the cursor in the top bar's search field (TopBarSearch.vue) from
   // the Ctrl+K shortcut, which is handled far away in keyboardShortcuts.ts.
   focusSearch: void

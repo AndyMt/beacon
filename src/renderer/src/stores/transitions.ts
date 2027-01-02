@@ -9,9 +9,17 @@ export type TransitionMode = 'off' | 'gapless' | 'crossfade'
 
 export const TRANSITION_MODES: readonly TransitionMode[] = ['off', 'gapless', 'crossfade']
 
+/** The two ways a song is mixed in by hand, from its menu: faded in, or on
+ * the beat, which takes longer to be heard. */
+export type MixInKind = 'crossfade' | 'beatmix'
+
+export const MIX_IN_KINDS: readonly MixInKind[] = ['crossfade', 'beatmix']
+
 export const CROSSFADE_SECONDS_MIN = 2
 export const CROSSFADE_SECONDS_MAX = 30
 const CROSSFADE_SECONDS_DEFAULT = 4
+/** Mixed in now: somebody who wants to hear the song soon. */
+const MIX_IN_SECONDS_MAX = 6
 // A beatmix is counted the way a DJ counts it: in phrases of 4, 8 or 16
 // bars. Lined up on the beat it can blend for longer than a plain
 // crossfade before it turns to mush; 8 bars are ~15 s at 128 BPM.
@@ -34,6 +42,11 @@ export interface TransitionsPayload {
   mode: TransitionMode
   crossfade_seconds: number
   beatmix_bars: BeatmixBars
+  /** Seconds a song mixed in by hand fades in over; without it a pick cuts.
+   * An older connect ignores it. */
+  skip_seconds?: number
+  /** Mixed in on the beat instead, where the songs allow it. */
+  skip_beatmix?: boolean
 }
 
 const KEY = 'beacon.transitions'
@@ -79,11 +92,23 @@ export const useTransitionsStore = defineStore('transitions', {
   state: (): TransitionSettings => load(),
   getters: {
     enabled: (state): boolean => state.mode !== 'off',
-    payload: (state): TransitionsPayload => ({
-      mode: state.mode,
-      crossfade_seconds: state.crossfadeSeconds,
-      beatmix_bars: state.beatmixBars,
-    }),
+    /** Seconds a song mixed in by hand fades in over. */
+    mixInSeconds: (state): number => Math.min(state.crossfadeSeconds, MIX_IN_SECONDS_MAX),
+    payload(state): TransitionsPayload {
+      return {
+        mode: state.mode,
+        crossfade_seconds: state.crossfadeSeconds,
+        beatmix_bars: state.beatmixBars,
+      }
+    },
+    /** `payload` for the one start that mixes a song in. */
+    mixInPayload(): (kind: MixInKind) => TransitionsPayload {
+      return (kind) => ({
+        ...this.payload,
+        skip_seconds: this.mixInSeconds,
+        skip_beatmix: kind === 'beatmix',
+      })
+    },
   },
   actions: {
     set(patch: Partial<TransitionSettings>): void {

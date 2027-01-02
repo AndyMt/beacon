@@ -20,7 +20,7 @@ from core.cast_position import (
 from core.claims import claims
 from core.playback_clock import POSITION_RESYNC_THRESHOLD
 from core.radio_position import RadioPositionTracker
-from core.session import build_status_dict, compute_position
+from core.session import build_status_dict, compute_position, mark_interrupted
 from core.state import StreamConnection, stream_url
 from core.stream_format import ProbedStream, content_type_from_extension
 from core.streamer import FALLBACK_FORMAT, OutputFormat
@@ -137,7 +137,8 @@ def test_status_reports_stream_info_for_a_resampled_dispatch_as_transcoding(
 # ── /play ─────────────────────────────────────────────────────────────────────
 
 
-def test_play_rejects_when_never_configured(client):
+def test_play_rejects_when_never_configured(client, default_session):
+    default_session.authenticated = False
     # No /config call ever happened for this session, so it's not
     # authenticated yet — see core/session.py's require_authenticated_session.
     r = client.post("/play", json={"song_ids": ["abc"]})
@@ -2065,6 +2066,104 @@ def test_apply_position_offset_calibrates_correctly_with_start_position(
     assert -2.0 < default_session.state.clock.position_offset < 2.0
 
 
+class TestWholeSecondPositions:
+    """A Sonos or DLNA device tells its position in whole seconds, cut off.
+    Taken at its word, the lyrics ran up to a second behind the sound."""
+
+    LAG = 1.37
+
+    @pytest.fixture
+    def speaker(self, default_session, monkeypatch):
+        """Playing LAG seconds behind a clock that only sleep() moves on."""
+        now = [1000.0]
+
+        async def sleep(seconds):
+            now[0] += seconds
+
+        monkeypatch.setattr("time.time", lambda: now[0])
+        monkeypatch.setattr("asyncio.sleep", sleep)
+        st = default_session.state
+        st.is_streaming = True
+        st.clock.start(0.0)
+        speaker = SonosDelivery("Küche")
+        st.active_delivery = speaker
+
+        async def get_position():
+            return int(max(0.0, now[0] - 1000.0 - self.LAG))
+
+        monkeypatch.setattr(speaker, "get_position", get_position)
+        monkeypatch.setattr(speaker, "current_uri", AsyncMock(return_value=None))
+        monkeypatch.setattr(speaker, "has_stopped", AsyncMock(return_value=False))
+        monkeypatch.setattr(speaker, "describe_transport", AsyncMock(return_value=None))
+        return speaker
+
+    def test_measures_to_a_fraction_of_a_second(self, default_session, speaker):
+        clock = default_session.state.clock
+        asyncio.run(apply_position_offset(default_session, speaker, clock.play_generation))
+        assert clock.position_offset == pytest.approx(-self.LAG, abs=0.05)
+
+    def test_a_connection_it_only_probes_does_not_move_the_clock(
+        self, default_session, speaker, monkeypatch
+    ):
+        """A Sonos opens a second one at the start of a stream and never plays
+        it, but routes/stream.py takes each new one for a reconnect."""
+        st = default_session.state
+        generation = st.clock.play_generation
+        speaker.stream_peer = "speaker"
+        played = StreamConnection(generation=generation, peer="speaker")
+        st.open_streams = [played]
+        told = speaker.get_position
+
+        async def probing_meanwhile():
+            if len(st.open_streams) == 1 and time.time() > 1001.0:
+                st.open_streams.append(
+                    StreamConnection(
+                        generation=generation,
+                        start=1.0,
+                        peer="speaker",
+                        last_handoff=played.last_handoff - 1,
+                    )
+                )
+                st.clock.restream_from(1.0)
+            return await told()
+
+        monkeypatch.setattr(speaker, "get_position", probing_meanwhile)
+        asyncio.run(apply_position_offset(default_session, speaker, generation))
+        assert len(st.open_streams) == 2
+        assert st.clock.position_offset == pytest.approx(-self.LAG, abs=0.05)
+
+    def test_resync_leaves_an_exact_clock_alone(self, default_session, speaker):
+        clock = default_session.state.clock
+        clock.set_fixed_offset(-self.LAG - 0.05)
+
+        async def check_all_over_a_second():
+            await asyncio.sleep(5)
+            for _ in range(20):
+                await resync_position_once(default_session, speaker, clock.play_generation)
+                await asyncio.sleep(0.05)
+
+        asyncio.run(check_all_over_a_second())
+        assert clock.position_offset == -self.LAG - 0.05
+        # Nor when the reading is a little old by the time it is here.
+        clock.set_fixed_offset(-self.LAG + 0.05)
+        asyncio.run(check_all_over_a_second())
+        assert clock.position_offset == -self.LAG + 0.05
+
+    def test_a_pause_while_measuring_ends_it(self, default_session, speaker, monkeypatch):
+        clock = default_session.state.clock
+        told = speaker.get_position
+
+        async def paused_after_a_while():
+            position = await told()
+            if position >= 1:
+                clock.is_paused = True
+            return position
+
+        monkeypatch.setattr(speaker, "get_position", paused_after_a_while)
+        asyncio.run(apply_position_offset(default_session, speaker, clock.play_generation))
+        assert clock.position_offset != pytest.approx(-self.LAG, abs=0.05)
+
+
 class TestStandsAsideForTheRadioTracker:
     """core/radio_position.py's tracker polls a station's device on its own
     schedule and calibrates the clock from those readings — so for that one
@@ -3023,6 +3122,40 @@ def test_resync_leaves_the_clock_alone_when_the_device_plays_something_else(
     assert "other.mp3" in caplog.text
 
 
+def _stopped_by_itself(default_session, target):
+    """One resync finds it playing at 56s, the next one stopped at 0:00."""
+    own = stream_url(default_session.session_id, "audio/mpeg")
+    with (
+        patch.object(target, "get_position", new=AsyncMock(side_effect=[56.0, 0.0])),
+        patch.object(target, "current_uri", new=AsyncMock(return_value=own)),
+        patch.object(target, "has_stopped", new=AsyncMock(return_value=True)),
+    ):
+        asyncio.run(resync_position_once(default_session, target, 0))
+        default_session.state.clock.play_start_time -= 8.0
+        asyncio.run(resync_position_once(default_session, target, 0))
+
+
+def test_a_device_that_stopped_does_not_pull_the_clock_to_its_start(default_session):
+    target = _rewound_on_the_device(default_session)
+    _stopped_by_itself(default_session, target)
+    assert default_session.state.clock.elapsed() == pytest.approx(64.0, abs=0.5)
+
+
+def test_an_interruption_is_resumed_from_where_the_device_last_played(default_session):
+    target = _rewound_on_the_device(default_session)
+    _stopped_by_itself(default_session, target)
+    asyncio.run(mark_interrupted(default_session))
+    assert default_session.state.clock.resume_offset == pytest.approx(56.0, abs=0.5)
+
+
+def test_one_of_several_speakers_stopping_does_not_say_where_the_others_are(default_session):
+    target = _rewound_on_the_device(default_session)
+    default_session.state.active_delivery = DeliveryManager([target, SonosDelivery("Bad")])
+    _stopped_by_itself(default_session, target)
+    asyncio.run(mark_interrupted(default_session))
+    assert default_session.state.clock.resume_offset == pytest.approx(64.0, abs=0.5)
+
+
 def test_resync_follows_a_rewind_on_this_sessions_own_stream(default_session):
     target = _rewound_on_the_device(default_session)
     own = stream_url(default_session.session_id, "audio/mpeg")
@@ -3213,3 +3346,26 @@ async def test_a_start_that_never_happened_says_why_without_offering_to_resume(d
     assert status["delivery_error"]["reason"] == "needs_pairing"
     assert status["delivery_error"]["device"] == "HomePod"
     assert default_session.state.is_streaming is False
+
+
+def test_a_failed_resume_stays_paused_and_can_be_tried_again(client, default_session):
+    default_session.media = SubsonicClient("http://nav")
+    st = default_session.state
+    st.active_delivery = ChromecastDelivery("TV")
+    st.clock.start(0.0)
+    st.clock.position_offset = -2.0
+    st.clock.pause(30.0)
+    play = AsyncMock(side_effect=RuntimeError("unreachable"))
+
+    with (
+        patch.object(ChromecastDelivery, "play", new=play),
+        patch.object(default_session.event_bus, "broadcast", new=AsyncMock()) as broadcast,
+    ):
+        client.post("/resume")
+        assert st.clock.is_paused
+        assert st.clock.elapsed() == 30.0
+        assert st.clock.resume_offset == 32.0
+        broadcast.assert_awaited_once()
+        client.post("/resume")
+
+    assert play.await_count == 2

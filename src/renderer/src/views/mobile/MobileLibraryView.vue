@@ -80,7 +80,7 @@
       </div>
     </sticky-filter>
 
-    <v-progress-circular v-if="libraryStore.loading" indeterminate class="view-notice" />
+    <v-progress-circular v-if="nothingYet" indeterminate class="view-notice" />
 
     <!-- The whole catalogue, virtualized: the scroll reaches its end
      - without anything to tap, and only the rows near the screen are
@@ -88,7 +88,9 @@
     <!-- One list for both layouts: a divider before each section, as on
        - the desktop, then rows - one item each as a list, a grid's width of
        - tiles otherwise. Each entry is measured (itemRef), since a divider
-       - and a row of tiles are not the height of a list row. -->
+       - and a row of tiles are not the height of a list row. Keyed apart:
+       - under one key Vue turned the first list row into a row of tiles and
+       - left it its class, so its tiles stood below each other. -->
     <div class="mobile-library__list">
       <v-virtual-scroll ref="scroller" renderless :items="entries" :item-height="entryHeight">
         <template #default="{ item: entry, index, itemRef }">
@@ -104,7 +106,7 @@
           </div>
           <div
             v-else-if="gridOn"
-            :key="entry.key"
+            :key="`tiles-${entry.key}`"
             :ref="itemRef"
             :data-item-index="entry.items[0]!.index"
             class="mobile-library__grid-row"
@@ -346,6 +348,12 @@ export default {
       if (this.view === 'artists') return this.artists
       return this.view === 'albums' ? this.albums : this.songs
     },
+    /** Still waiting for the list itself. The loading flag alone is set by any
+     * request of the store, an album being played among them, and must not
+     * take away a list that is already there. */
+    nothingYet(): boolean {
+      return this.libraryStore.loading && !this.currentItems.length
+    },
     sortItems(): { title: string; value: string }[] {
       return sortKeysOf(this.view, this.browseContext).map((key) => ({
         title: this.$t(sortLabelKeyOf(this.view, key)),
@@ -477,7 +485,7 @@ export default {
       ) as Artist[]
     },
     showEmptyState(): boolean {
-      if (this.libraryStore.loading) return false
+      if (this.nothingYet) return false
       if (this.view === 'artists') return this.filteredArtists.length === 0
       return this.showingSongs ? this.filteredSongs.length === 0 : this.filteredAlbums.length === 0
     },
@@ -498,7 +506,7 @@ export default {
   watch: {
     view(view: LibraryTab) {
       if (view === 'albums') void this.libraryStore.fetchAlbums()
-      if (view === 'artists') void this.libraryStore.fetchArtists()
+      if (view === 'artists') void this.libraryStore.fetchArtistsWithStats()
       this.activeSection = null
       this.rememberPlace()
     },

@@ -1,6 +1,7 @@
 """Tests for media/plex_bridge.py and routes/proxy.py's dispatch to it."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -226,6 +227,16 @@ def test_map_album_carries_the_album_page_extras():
     assert album["releaseTypes"] == ["single"]
     assert album["genres"] == [{"name": "Reggae"}, {"name": "Dub"}]
     assert album["musicBrainzId"] == "23022-abc"
+
+
+def test_map_song_carries_every_genre_in_lists_too():
+    """The Genres page is built from the song list alone: with only the
+    first genre there, the others were missing from it (#138)."""
+    song = plex_bridge._map_song(
+        {"ratingKey": "1", "Genre": [{"tag": "Electronic"}, {"tag": "Psytrance"}]}
+    )
+    assert song["genre"] == "Electronic"
+    assert song["genres"] == [{"name": "Electronic"}, {"name": "Psytrance"}]
 
 
 def test_map_album_omits_the_extras_it_does_not_have():
@@ -1690,7 +1701,6 @@ def test_map_song_detail_omits_what_the_server_did_not_report():
         "played",
         "sortName",
         "musicBrainzId",
-        "genres",
         "moods",
         "albumArtists",
     ):
@@ -2292,3 +2302,38 @@ def test_folder_ids_from_a_plain_dict(params, expected):
 def test_folder_ids_from_query_params():
     params = QueryParams("musicFolderId=5&musicFolderId=7&size=3")
     assert bridge.folder_ids(params) == ["5", "7"]
+
+
+@pytest.mark.parametrize(
+    "endpoint, running, kept",
+    [("startScan", False, False), ("getScanStatus", True, True), ("getScanStatus", False, False)],
+)
+def test_a_scan_drops_the_kept_listings(client, plex_session, monkeypatch, endpoint, running, kept):
+    activity = [{"type": "library.update.section", "progress": 1}] if running else []
+    fake_client, _calls = _fake_px_client(
+        {
+            "/library/sections": _MUSIC_SECTION,
+            "/activities": {"MediaContainer": {"Activity": activity}},
+        }
+    )
+    monkeypatch.setattr(plex_bridge, "_get_client", lambda: fake_client)
+    monkeypatch.setitem(bridge._prefixes, ("listing",), (time.monotonic(), ["old"], True))
+
+    client.get(f"/rest/{endpoint}.view")
+
+    assert (("listing",) in bridge._prefixes) is kept
+
+
+def test_a_compilation_track_names_its_own_artist():
+    item = {
+        "ratingKey": 1,
+        "title": "Song",
+        "grandparentTitle": "Various Artists",
+        "grandparentRatingKey": 9,
+    }
+    assert plex_bridge._map_song(item)["artistId"] == "9"
+
+    song = plex_bridge._map_song({**item, "originalTitle": "Performer"})
+    assert song["artist"] == "Performer"
+    # Would link the performer's name to "Various Artists".
+    assert "artistId" not in song

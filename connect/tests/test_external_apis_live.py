@@ -25,7 +25,16 @@ import asyncio
 import httpx
 import pytest
 
-from core import deezer, fanart, itunes, listenbrainz, party_probe, radio_browser, recommendations
+from core import (
+    apple_music,
+    deezer,
+    fanart,
+    itunes,
+    listenbrainz,
+    party_probe,
+    radio_browser,
+    recommendations,
+)
 from media import plex
 
 pytestmark = pytest.mark.live
@@ -44,9 +53,11 @@ async def _isolated(monkeypatch, tmp_path):
     new loop), and the on-disk and in-memory caches emptied, so every call
     really reaches the service."""
     clients = []
-    for module in (deezer, fanart, listenbrainz, radio_browser, recommendations):
+    for module in (apple_music, deezer, fanart, listenbrainz, radio_browser, recommendations):
         old = module._client
-        fresh = httpx.AsyncClient(timeout=old.timeout, headers=old.headers)
+        fresh = httpx.AsyncClient(
+            timeout=old.timeout, headers=old.headers, follow_redirects=old.follow_redirects
+        )
         clients.append(fresh)
         monkeypatch.setattr(module, "_client", fresh)
 
@@ -121,6 +132,10 @@ async def test_itunes_previews_and_album():
     assert album and len(album["tracks"]) >= 10
 
 
+async def test_apple_music_chart():
+    assert len(await apple_music.get_chart("DE", 100)) >= 90
+
+
 async def test_deezer_artist_images():
     images = await recommendations.get_artist_images([ARTIST])
     assert images[ARTIST] and images[ARTIST]["image"]
@@ -191,6 +206,18 @@ async def test_listenbrainz_tag_radio_and_cover_art():
 async def test_listenbrainz_artist_top():
     tracks = await listenbrainz.get_artist_top_recordings(ARTIST, 5)
     assert tracks
+
+
+async def test_listenbrainz_playlists():
+    # The account of ListenBrainz's own lead, which always has some.
+    playlists = await listenbrainz.get_user_playlists("rob")
+    assert playlists and playlists[0]["title"]
+    assert await listenbrainz.get_playlist_tracks(playlists[0]["id"])
+
+
+async def test_listenbrainz_playlist_search():
+    found = await listenbrainz.search_playlists("trip hop")
+    assert found and all(p["id"] and p["title"] for p in found)
 
 
 # --- fanart.tv ---------------------------------------------------------------

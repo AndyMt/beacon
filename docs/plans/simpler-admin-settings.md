@@ -1,7 +1,6 @@
 # Plan: simpler settings for administrators
 
-Status: all five sections built on `feature/simpler-admin-settings`,
-covered by the suites, not yet tried between two real Beacons. Section 5
+Status: all five sections built, released in 2.0.0 (2026-12-19). Section 5
 became the help's pictures only. See "Handover" at the end.
 
 ## What it is for
@@ -14,7 +13,7 @@ of its own:
 | ------------------------------------------------- | ------------------------- | ----------------------------------------------------- | ---------------------------------------- |
 | Account password                                  | Accounts                  | Login                                                 | General > Accounts                       |
 | Sign-in password (made when signing in from afar) | by itself                 | by itself                                             | General > Where you are signed in        |
-| App password                                      | the browser on the server | Amperfy, Symfonium, AudioMuse                         | Connections > Music apps                 |
+| App password                                      | the browser on the server | Amperfy, Tempus, AudioMuse                            | Connections > Music apps                 |
 | Device key                                        | the browser on the server | the desktop's Beacon server, Home Assistant, own apps | Connections > Beacon apps and automation |
 | Logins to more media servers                      | each server               | More media servers                                    | General > More media servers             |
 

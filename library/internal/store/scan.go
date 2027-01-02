@@ -19,6 +19,9 @@ type Library struct {
 	LastScanAt int64
 	// The tags.ReadVersion every file was last read with.
 	ReadVersion int
+	// Pattern is how its files are named (internal/naming), "" for the
+	// default.
+	Pattern string
 }
 
 // EnsureLibrary returns the library for a path, creating it on first use,
@@ -33,14 +36,14 @@ func (s *Store) EnsureLibrary(ctx context.Context, name, path string) (Library, 
 	}
 	var l Library
 	err = s.db.QueryRowContext(ctx,
-		`SELECT id, name, path, last_scan_at, read_version FROM library WHERE path = ?`, path).
-		Scan(&l.ID, &l.Name, &l.Path, &l.LastScanAt, &l.ReadVersion)
+		`SELECT id, name, path, last_scan_at, read_version, path_pattern FROM library WHERE path = ?`, path).
+		Scan(&l.ID, &l.Name, &l.Path, &l.LastScanAt, &l.ReadVersion, &l.Pattern)
 	return l, err
 }
 
 // Libraries lists every library.
 func (s *Store) Libraries(ctx context.Context) ([]Library, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, path, last_scan_at, read_version FROM library ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, path, last_scan_at, read_version, path_pattern FROM library ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +51,7 @@ func (s *Store) Libraries(ctx context.Context) ([]Library, error) {
 	var out []Library
 	for rows.Next() {
 		var l Library
-		if err := rows.Scan(&l.ID, &l.Name, &l.Path, &l.LastScanAt, &l.ReadVersion); err != nil {
+		if err := rows.Scan(&l.ID, &l.Name, &l.Path, &l.LastScanAt, &l.ReadVersion, &l.Pattern); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
@@ -157,7 +160,7 @@ func (s *Store) WriteSongs(ctx context.Context, batch []SongWrite) ([]string, er
 			t.MBReleaseTrackID, t.MBRecordingID, t.MBAlbumID, t.MBReleaseGroupID,
 			rg.TrackGain, rg.TrackPeak, rg.AlbumGain, rg.AlbumPeak,
 			w.Props.Duration, w.Props.BitRate, w.Props.SampleRate, w.Props.BitDepth, w.Props.Channels,
-			w.Suffix, w.Props.HasPicture, now,
+			w.Suffix, w.Props.HasPicture, t.Title == "", t.TrackSide, t.AlbumArtistByID(), now,
 		}
 		if isNew {
 			_, err = tx.ExecContext(ctx, `INSERT INTO song (
@@ -172,7 +175,7 @@ func (s *Store) WriteSongs(ctx context.Context, batch []SongWrite) ([]string, er
 				mbz_release_track_id, mbz_recording_id, mbz_album_id, mbz_release_group_id,
 				rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak,
 				duration, bitrate, sample_rate, bit_depth, channels,
-				suffix, has_picture, updated_at, id, created_at
+				suffix, has_picture, untitled, track_side, album_artist_by_id, updated_at, id, created_at
 			) VALUES (`+placeholders(len(args)+2)+`)`, append(args, id, addedAt(w.Added, now))...)
 		} else {
 			_, err = tx.ExecContext(ctx, `UPDATE song SET
@@ -187,7 +190,7 @@ func (s *Store) WriteSongs(ctx context.Context, batch []SongWrite) ([]string, er
 				mbz_release_track_id = ?, mbz_recording_id = ?, mbz_album_id = ?, mbz_release_group_id = ?,
 				rg_track_gain = ?, rg_track_peak = ?, rg_album_gain = ?, rg_album_peak = ?,
 				duration = ?, bitrate = ?, sample_rate = ?, bit_depth = ?, channels = ?,
-				suffix = ?, has_picture = ?, updated_at = ?,
+				suffix = ?, has_picture = ?, untitled = ?, track_side = ?, album_artist_by_id = ?, updated_at = ?,
 				missing = 0, missing_since = 0, deleted_at = 0
 				WHERE id = ?`, append(args, id)...)
 		}

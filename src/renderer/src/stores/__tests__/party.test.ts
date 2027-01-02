@@ -69,6 +69,34 @@ describe('party wishes', () => {
     expect(ids(playback)).toEqual(['now', 'host1', 'w1'])
   })
 
+  it('lands behind it where the mix passed over a song on the way', () => {
+    const { playback, party } = setup(['now', 'away', 'host1', 'host2'])
+    playback.mixNextLocked = true
+    playback.mixLockedSongIds = ['host1']
+    party.wish(makeSong('w1'), 'anna', 'Anna', 3)
+    expect(ids(playback)).toEqual(['now', 'away', 'host1', 'w1', 'host2'])
+  })
+
+  it.each([
+    { queue: ['now', 'x', 'h1', 'x', 'h2'], wished: 'h2' },
+    { queue: ['now', 'x', 'h1', 'h2', 'x'], wished: 'h1' },
+    { queue: ['x', 'h1', 'h2', 'x'], wished: 'h1' },
+  ])('puts $wished back behind the right x of $queue', ({ queue, wished }) => {
+    const { playback, party } = setup(queue)
+    party.wish(makeSong(wished), 'anna', 'Anna', 3)
+    party.withdraw(party.requests[0]!.id, 'anna')
+    expect(ids(playback)).toEqual(queue)
+  })
+
+  it('takes a withdrawn song that had played before out of the unshuffled order', () => {
+    const { playback, party } = setup(['s', 'now', 'h1'])
+    playback.currentIndex = 1
+    party.wish(makeSong('s'), 'anna', 'Anna', 3)
+    party.withdraw(party.requests[0]!.id, 'anna')
+    expect(ids(playback)).toEqual(['s', 'now', 'h1'])
+    expect(playback.originalQueue.map((s) => s.id)).toEqual(['s', 'now', 'h1'])
+  })
+
   it('a song already coming up is not moved in front of it either', () => {
     const { playback, party } = setup(['now', 'host1', 'host2'])
     playback.mixNextLocked = true
@@ -184,6 +212,33 @@ describe('withdrawing a wish', () => {
     expect(party.requests).toEqual([])
   })
 
+  it('puts the host’s own song back instead of taking it out', () => {
+    const { playback, party } = setup(['now', 'h1', 'h2', 'h3', 'h4'])
+    party.wish(makeSong('h3'), 'anna', 'Anna', 3)
+    party.wish(makeSong('b1'), 'ben', 'Ben', 3)
+    expect(ids(playback)).toEqual(['now', 'h3', 'b1', 'h1', 'h2', 'h4'])
+    party.withdraw(party.requests[0]!.id, 'anna')
+    expect(ids(playback)).toEqual(['now', 'b1', 'h1', 'h2', 'h3', 'h4'])
+    expect(party.requests.map((r) => r.song.id)).toEqual(['b1'])
+  })
+
+  it('leaves it where it is once its old place has gone by', () => {
+    const { playback, party } = setup(['now', 'h1', 'h2'])
+    party.wish(makeSong('h1'), 'anna', 'Anna', 3)
+    party.withdraw(party.requests[0]!.id, 'anna')
+    expect(ids(playback)).toEqual(['now', 'h1', 'h2'])
+    expect(party.requests).toEqual([])
+  })
+
+  it('hands connect whose song it was', () => {
+    const { party } = setup(['now', 'h1', 'h2'])
+    party.wish(makeSong('h2'), 'anna', 'Anna', 3)
+    party.wish(makeSong('b1'), 'ben', 'Ben', 3)
+    const requests = party.snapshotRequests()
+    expect(requests['1']!.came_after).toBe('h1')
+    expect(requests['2']!.came_after).toBeNull()
+  })
+
   it('refuses someone else’s wish', () => {
     const { playback, party } = setup(['now'])
     party.wish(makeSong('a1'), 'anna', 'Anna', 3)
@@ -208,6 +263,74 @@ describe('withdrawing a wish', () => {
     playback.mixNextLocked = true
     expect(refusal(() => party.withdraw(id, 'anna'))).toBe('not-found')
     expect(party.requests).toHaveLength(1)
+  })
+})
+
+describe('the host starting another queue', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  function withWishes() {
+    const { playback, party } = setup(['now', 'h1'])
+    party.wish(makeSong('a1'), 'anna', 'Anna', 3)
+    party.wish(makeSong('b1'), 'ben', 'Ben', 3)
+    return { playback, party }
+  }
+
+  it('keeps the wishes, right after its first song', () => {
+    const { playback, party } = withWishes()
+    playback.setQueue(['n1', 'n2', 'n3'].map((id) => makeSong(id)))
+    expect(ids(playback)).toEqual(['n1', 'a1', 'b1', 'n2', 'n3'])
+    expect(playback.originalQueue.map((s) => s.id)).toEqual(['n1', 'a1', 'b1', 'n2', 'n3'])
+    expect(party.activeRequests.map((r) => [r.guestName, r.position])).toEqual([
+      ['Anna', 1],
+      ['Ben', 2],
+    ])
+  })
+
+  it('goes by the song it starts at', () => {
+    const { playback, party } = withWishes()
+    playback.setQueue(
+      ['a1', 'n2', 'n3'].map((id) => makeSong(id)),
+      1,
+    )
+    expect(ids(playback)).toEqual(['a1', 'n2', 'a1', 'b1', 'n3'])
+    expect(party.activeRequests.map((r) => r.position)).toEqual([2, 3])
+  })
+
+  it('does not queue a wish twice that the new queue holds', () => {
+    const { playback, party } = withWishes()
+    playback.setQueue(['n1', 'n2', 'a1'].map((id) => makeSong(id)))
+    expect(ids(playback)).toEqual(['n1', 'b1', 'n2', 'a1'])
+    expect(party.requestAt(3)?.guestName).toBe('Anna')
+  })
+
+  it('leaves behind a wish that has had its turn', () => {
+    const { playback, party } = withWishes()
+    playback.currentIndex = 1 // a1 plays
+    playback.setQueue(['n1', 'n2'].map((id) => makeSong(id)))
+    expect(ids(playback)).toEqual(['n1', 'b1', 'n2'])
+    expect(party.requests.map((r) => r.song.id)).toEqual(['b1'])
+  })
+
+  it('keeps them too where only what comes next is replaced', () => {
+    const { playback, party } = withWishes()
+    playback.mixNextLocked = true // a1 is settled
+    playback.replaceQueueAfterCurrent(['n1', 'n2'].map((id) => makeSong(id)))
+    expect(ids(playback)).toEqual(['now', 'a1', 'b1', 'n1', 'n2'])
+    expect(party.activeRequests.map((r) => r.position)).toEqual([1, 2])
+  })
+
+  it('leaves the requests to connect while casting', () => {
+    const { playback, party } = setup(['now', 'a1'])
+    party.castRequests = [
+      { id: 'r1', position: 1, guest_id: 'anna', guest_name: 'Anna', requested_at: 1 },
+    ]
+    playback.setQueue(['n1', 'n2'].map((id) => makeSong(id)))
+    expect(ids(playback)).toEqual(['n1', 'a1', 'n2'])
+    expect(party.requests).toEqual([])
   })
 })
 
@@ -249,6 +372,14 @@ describe('wishInsertIndex', () => {
     ]
     expect(wishInsertIndex(pending, 'c', 0)).toBe(3)
     expect(wishInsertIndex(pending, 'b', 0)).toBe(4)
+  })
+
+  it('does not go behind a wish a shuffle carried off', () => {
+    expect(wishInsertIndex([{ guestId: 'a', position: 6 }], 'b', 0)).toBe(1)
+  })
+
+  it('keeps the turns with a few songs in between', () => {
+    expect(wishInsertIndex([{ guestId: 'a', position: 2 }], 'b', 0)).toBe(3)
   })
 })
 

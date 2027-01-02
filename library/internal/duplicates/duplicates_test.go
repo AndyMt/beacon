@@ -1,6 +1,7 @@
 package duplicates
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/mihaitom/beacon/library/internal/fsmove"
 	"github.com/mihaitom/beacon/library/internal/ondisk"
 	"github.com/mihaitom/beacon/library/internal/store"
+	"github.com/mihaitom/beacon/library/internal/tagwrite"
 )
 
 func song(id, path, suffix, artist, title string, duration float64) store.DuplicateCandidate {
@@ -150,6 +152,113 @@ func TestTheSameRecordingIsFoundUnderOtherTags(t *testing.T) {
 	}
 }
 
+func TestTheSameSoundIsFoundUnderOtherNames(t *testing.T) {
+	mp3 := song("mp3", "a.mp3", "mp3", "Artist", "Wrong Name", 200)
+	flac := song("flac", "b.flac", "flac", "Other", "Right Name", 200)
+	bare := song("bare", "c.mp3", "mp3", "", "", 200)
+	mp3.Sound, flac.Sound, bare.Sound = "x", "x", "x"
+	mp3.Bitrate = 128
+	all := []store.DuplicateCandidate{mp3, flac, bare}
+	groups := found(t, all, matchAll(true))
+	if len(groups) != 1 || groups[0].Kind != KindSound || len(groups[0].Songs) != 3 || groups[0].Songs[0].ID != "flac" {
+		t.Fatalf("groups %v", groups)
+	}
+	// AcoustID alone does not say so, at the same length either.
+	for name, fp := range map[string]Fingerprints{"unlike": matchAll(false), "not compared": nil} {
+		if groups := found(t, all, fp); len(groups) != 0 {
+			t.Errorf("%s: %v", name, groups)
+		}
+	}
+	flac.Title = "Right Name (Live)"
+	if groups := found(t, []store.DuplicateCandidate{mp3, flac}, matchAll(true)); len(groups) != 0 {
+		t.Errorf("another version: %v", groups)
+	}
+	flac.Title, flac.Sound = "Right Name", "y"
+	if groups := found(t, []store.DuplicateCandidate{mp3, flac}, matchAll(true)); len(groups) != 0 {
+		t.Errorf("another sound: %v", groups)
+	}
+}
+
+// The copies that share their tags are one group, and the one kept of them
+// goes on to be compared.
+func TestASongUnderAnotherNameIsFoundBesideCopiesByTheirTags(t *testing.T) {
+	songs := []store.DuplicateCandidate{
+		song("a", "a.mp3", "mp3", "Artist", "Song", 200),
+		song("b", "b.flac", "flac", "Artist", "Song", 200),
+		song("c", "c.mp3", "mp3", "Artist", "Wrong Name", 200),
+	}
+	for i := range songs {
+		songs[i].Sound = "x"
+	}
+	groups := found(t, songs, matchAll(true))
+	if len(groups) != 2 || groups[0].Kind != KindTags || groups[1].Kind != KindSound || !slices.Equal(ids(groups[1]), []string{"b", "c"}) {
+		t.Fatalf("groups %v", groups)
+	}
+}
+
+func TestWhatWasHeardInASongGoesIntoTheSearch(t *testing.T) {
+	e := newResolveEnv(t)
+	e.job.fp = matchAll(true)
+	a, b := e.add("a.mp3", ""), e.add("b.mp3", "")
+	e.exec(`UPDATE song SET title = 'One', artist = 'A', duration = 200 WHERE id = ?`, a)
+	e.exec(`UPDATE song SET title = 'Two', artist = 'B', duration = 200 WHERE id = ?`, b)
+	heard := func(sure bool, length float64) {
+		t.Helper()
+		var songs []store.HeardSong
+		for _, id := range []string{a, b} {
+			songs = append(songs, store.HeardSong{ID: id, Duration: length, Sound: store.Sound{ID: "x", Sure: sure}})
+		}
+		if err := e.st.SaveSounds(e.ctx, songs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	heard(false, 200)
+	if got := e.groupsFound(store.DuplicateScope{}); len(got) != 0 {
+		t.Errorf("not sure: %v", got)
+	}
+	heard(true, 100) // another file by now
+	if got := e.groupsFound(store.DuplicateScope{}); len(got) != 0 {
+		t.Errorf("heard in another length: %v", got)
+	}
+	heard(true, 200)
+	if got := e.groupsFound(store.DuplicateScope{}); len(got) != 1 {
+		t.Fatalf("found %v", got)
+	}
+	e.exec(`INSERT INTO sound_check (song_id, verdict, title, artist, artists, recording, duration, mtime, size, checked_at)
+		SELECT id, 'other', title, artist, artists, mbz_recording_id, duration, mtime, size, 0 FROM song WHERE id = ?`, a)
+	misnamed := func() (out []string) {
+		list, err := e.st.Duplicates(e.ctx, store.DuplicateFilter{Kind: KindSound, Limit: 10})
+		if err != nil || len(list.Groups) != 1 {
+			t.Fatal(list, err)
+		}
+		for _, s := range list.Groups[0].Songs {
+			if s.Misnamed {
+				out = append(out, s.ID)
+			}
+		}
+		return out
+	}
+	if got := misnamed(); !slices.Equal(got, []string{a}) {
+		t.Errorf("misnamed %v", got)
+	}
+	// Those with the tags of another file as well, but not while in doubt.
+	e.exec(`UPDATE song SET mbz_recording_id = 'rec'`)
+	e.exec(`UPDATE sound_check SET verdict = 'same', recording = 'rec', rival_for = 'rec'`)
+	e.exec(`INSERT INTO sound_rival (song_id, other_id, acoustid, other_acoustid, likeness)
+		SELECT ?1, id, '', '', 0.1 FROM song WHERE id <> ?1`, a)
+	if got := misnamed(); len(got) != 0 {
+		t.Errorf("misnamed for a doubt: %v", got)
+	}
+	e.exec(`UPDATE sound_check SET rival_sure = 1`)
+	if got := misnamed(); !slices.Equal(got, []string{a}) {
+		t.Errorf("with the tags of another one: %v", got)
+	}
+	e.exec(`UPDATE song SET title = 'Two' WHERE id = ?`, a)
+	if got := misnamed(); len(got) != 0 {
+		t.Errorf("still misnamed under its new name: %v", got)
+	}
+}
+
 // Real files: the same bytes are one group, a hardlink is no copy at all.
 func TestTheSameFileIsFoundAndAHardlinkIsNot(t *testing.T) {
 	dir := t.TempDir()
@@ -273,6 +382,41 @@ func (e *resolveEnv) one(q string, args ...any) any {
 }
 
 func direct(f func() error) error { return f() }
+
+func TestOneOfTwoSongsPickedByHandTakesTheOthersHistory(t *testing.T) {
+	e := newResolveEnv(t)
+	keep, drop := e.add("A/Wrong name.flac", "a"), e.add("B/Song.mp3", "b")
+	e.exec(`INSERT INTO annotation (user_id, item_type, item_id, starred_at) VALUES (?, 'song', ?, 1000)`, e.users[0], drop)
+	res, err := e.job.KeepOneOf(e.ctx, keep, drop, direct)
+	if err != nil || res.Kept.ID != keep || !slices.Equal(res.Moved, []string{drop}) {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if v := e.one(`SELECT starred_at FROM annotation WHERE item_id = ?`, keep); v != int64(1000) {
+		t.Errorf("the favourite did not go along: %v", v)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, "A/Wrong name.flac")); err != nil {
+		t.Error("the one kept is not where it was:", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, "B/Song.mp3")); err == nil {
+		t.Error("the other one is still there")
+	}
+}
+
+func TestAFileChangedSinceTheScanIsNotPutAsideByHand(t *testing.T) {
+	for _, changed := range []string{"A/Song.flac", "B/Song.mp3"} {
+		e := newResolveEnv(t)
+		keep, drop := e.add("A/Song.flac", "a"), e.add("B/Song.mp3", "b")
+		if err := os.WriteFile(filepath.Join(e.root, changed), []byte("another song altogether"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.job.KeepOneOf(e.ctx, keep, drop, direct); !errors.Is(err, ErrChanged) {
+			t.Errorf("%s: %v", changed, err)
+		}
+		if _, err := os.Stat(filepath.Join(e.root, "B/Song.mp3")); err != nil {
+			t.Errorf("%s: the other file went: %v", changed, err)
+		}
+	}
+}
 
 func TestResolvingCarriesEveryAccountsHistoryAndMovesTheFile(t *testing.T) {
 	e := newResolveEnv(t)
@@ -456,6 +600,20 @@ func TestAChangedCopyIsNotDecidedOn(t *testing.T) {
 	}
 	if _, err := e.job.Resolve(e.ctx, "nothing", keep, direct); !errors.Is(err, ErrGone) {
 		t.Errorf("no group: %v", err)
+	}
+}
+
+func TestACopyCutOffInAWriteIsNotDecidedOn(t *testing.T) {
+	for _, cut := range []string{"A/Song.flac", "B/Song.mp3"} {
+		e := newResolveEnv(t)
+		keep, other := e.add("A/Song.flac", "a"), e.add("B/Song.mp3", "b")
+		entry := tagwrite.JournalEntry{Path: filepath.Join(e.root, cut), Runs: []tagwrite.Run{{Old: []byte("x"), New: []byte("y")}}}
+		if _, err := e.st.Journal().Begin(e.ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.job.Resolve(e.ctx, e.group(keep, other), keep, direct); !errors.Is(err, ErrMove) || !errors.Is(err, tagwrite.ErrUnfinished) {
+			t.Errorf("%s: %v", cut, err)
+		}
 	}
 }
 
@@ -779,6 +937,11 @@ func TestASearchWithinEachLibraryLeavesCopiesAcrossThemAlone(t *testing.T) {
 	there := addOther("A/Song.mp3")
 
 	across := e.groupsFound(store.DuplicateScope{})
+	if len(across) != 0 {
+		t.Errorf("listed though they are kept apart: %v", across)
+	}
+	e.apart("off")
+	across = e.groupsFound(store.DuplicateScope{})
 	if len(across) != 1 || !slices.Contains(across[0], here) || !slices.Contains(across[0], there) {
 		t.Errorf("across: %v", across)
 	}
@@ -796,6 +959,36 @@ func TestASearchWithinEachLibraryLeavesCopiesAcrossThemAlone(t *testing.T) {
 	// Not "every library": the one picked is gone.
 	if _, scope, _ = e.st.DuplicateSearchedAt(e.ctx); len(scope.Libraries) != 0 || scope.All {
 		t.Errorf("a deleted library still remembered, or taken for all: %+v", scope)
+	}
+}
+
+func (e *resolveEnv) apart(v string) {
+	e.t.Helper()
+	if err := e.st.SetSetting(e.ctx, store.SettingLibrariesApart, v); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestNoFileGoesForOneOfALibraryKeptApart(t *testing.T) {
+	e := newResolveEnv(t)
+	_, addOther := e.otherLibrary()
+	here, there := e.add("A/Song.mp3", ""), addOther("A/Song.mp3")
+	e.apart("off")
+	if got := e.groupsFound(store.DuplicateScope{}); len(got) != 1 {
+		t.Fatalf("%v", got)
+	}
+	list, _ := e.st.Duplicates(e.ctx, store.DuplicateFilter{Limit: 1})
+	direct := func(f func() error) error { return f() }
+	e.apart("on")
+	if _, err := e.job.Resolve(e.ctx, list.Groups[0].ID, here, direct); !errors.Is(err, ErrApart) {
+		t.Errorf("a group from before: %v", err)
+	}
+	if _, err := e.job.KeepOneOf(e.ctx, here, there, direct); !errors.Is(err, ErrApart) {
+		t.Errorf("one of two: %v", err)
+	}
+	e.apart("off")
+	if _, err := e.job.KeepOneOf(e.ctx, here, there, direct); err != nil {
+		t.Errorf("no longer apart: %v", err)
 	}
 }
 
@@ -976,4 +1169,62 @@ func TestAnUnfinishedDecisionWaitsWhileItsMusicIsOutOfReach(t *testing.T) {
 	if _, err := os.Stat(from); err != nil {
 		t.Errorf("not back: %v", err)
 	}
+}
+
+// A WAV another tagger damaged is lossless by its name only.
+func TestADamagedCopyIsNotSuggested(t *testing.T) {
+	root := t.TempDir()
+	write := func(name string, after []byte) store.DuplicateCandidate {
+		body := append([]byte("WAVEdata\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), after...)
+		file := append(append([]byte("RIFF"), byte(len(body)), 0, 0, 0), body...)
+		if err := os.WriteFile(filepath.Join(root, name), file, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := song(name, name, "wav", "A", "Song", 200)
+		s.LibraryPath = root
+		return s
+	}
+	mp3 := song("mp3", "a.mp3", "mp3", "A", "Song", 200)
+	mp3.LibraryPath = root
+	broken, whole := write("broken.wav", bytes.Repeat([]byte{0xC4}, 40)), write("whole.wav", nil)
+
+	if got := ids(found(t, []store.DuplicateCandidate{broken, mp3, whole}, nil)[0]); got[0] != "whole.wav" {
+		t.Errorf("%v", got)
+	}
+	if got := ids(found(t, []store.DuplicateCandidate{broken, mp3}, nil)[0]); got[0] != "mp3" {
+		t.Errorf("%v", got)
+	}
+	if Quality(mp3, broken) != 1 || Quality(broken, mp3) != -1 || Quality(whole, mp3) != 1 {
+		t.Error("the quality of a damaged file")
+	}
+}
+
+func TestBeforeTheFirstSearchEveryLibraryIsTaken(t *testing.T) {
+	e := newResolveEnv(t)
+	if at, scope, err := e.st.DuplicateSearchedAt(e.ctx); err != nil || !at.IsZero() || !scope.All {
+		t.Errorf("%v %+v %v", at, scope, err)
+	}
+}
+
+// Two copies in one library are listed only by a new search where the last one
+// has them together with one of another library.
+func TestDuplicatesHiddenWithThoseOfAnotherLibraryAreKnown(t *testing.T) {
+	e := newResolveEnv(t)
+	_, addOther := e.otherLibrary()
+	a, b, there := e.add("A/x.mp3", ""), e.add("B/x.mp3", ""), addOther("A/x.mp3")
+	hidden := func(want bool, songs ...string) {
+		t.Helper()
+		if err := e.st.ReplaceDuplicates(e.ctx, []store.DuplicateGroup{{ID: "g", Kind: KindTags, Suggested: songs[0], SongIDs: songs}},
+			store.DuplicateScope{}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := e.st.HiddenDuplicates(e.ctx); err != nil || got != want {
+			t.Errorf("%v: %v %v", songs, got, err)
+		}
+	}
+	hidden(true, a, b, there)
+	hidden(false, a, there)
+	hidden(false, a, b)
+	e.apart("off")
+	hidden(false, a, b, there)
 }

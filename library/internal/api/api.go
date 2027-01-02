@@ -13,12 +13,18 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/mihaitom/beacon/library/internal/duplicates"
+	"github.com/mihaitom/beacon/library/internal/importing"
 	"github.com/mihaitom/beacon/library/internal/loginlimit"
 	"github.com/mihaitom/beacon/library/internal/measure"
+	"github.com/mihaitom/beacon/library/internal/sorting"
+	"github.com/mihaitom/beacon/library/internal/soundcheck"
 	"github.com/mihaitom/beacon/library/internal/store"
+	"github.com/mihaitom/beacon/library/internal/tagbulk"
+	"github.com/mihaitom/beacon/library/internal/tagging"
 	"github.com/mihaitom/beacon/library/internal/tagwrite"
 	"github.com/mihaitom/beacon/library/internal/takein"
 	"github.com/mihaitom/beacon/library/internal/trash"
@@ -45,8 +51,25 @@ type Server struct {
 	duplicates *duplicates.Job
 	// trash is nil until WithTrash.
 	trash *trash.Job
+	// tagging is nil until WithTagging.
+	tagging *tagging.Job
+	// begun is when the service started: it knows no call from before.
+	begun time.Time
+	// patient are the calls that take longer than one answer may.
+	patient patient
+	// turns are the calls that wait for the files to be free.
+	turns turns
+	// changing counts what runs in whileIdle.
+	changing atomic.Int32
+	// plans are the last renamings shown, for their full lists.
+	plans plans
+	names namesCount
 	// takeIn is nil until WithTakeIn.
 	takeIn  *takein.Job
+	imports *importing.Job
+	bulk    *tagbulk.Job
+	sounds  *soundcheck.Job
+	sorting *sorting.Job
 	version string
 	log     *slog.Logger
 	setup   Setup
@@ -111,7 +134,7 @@ var forApps = map[string]bool{"POST /sign-out": true}
 // New builds the API. ctx is the service's: a measuring started through
 // it runs until the service stops, not until the request ends.
 func New(ctx context.Context, auth Authenticator, s *store.Store, m *measure.Job, version string, log *slog.Logger) *Server {
-	return &Server{ctx: ctx, auth: auth, store: s, measure: m, version: version, log: log,
+	return &Server{ctx: ctx, begun: time.Now(), auth: auth, store: s, measure: m, version: version, log: log,
 		signIns: loginlimit.New(signInFailures, signInWindow),
 		chosen:  loginlimit.New(chosenPasswords, chosenPasswordWindow)}
 }
@@ -203,11 +226,78 @@ func (s *Server) routes() map[string]route {
 		"GET /duplicates/search":              {adminOnly, s.duplicateSearch},
 		"POST /duplicates/search":             {adminOnly, s.duplicateSearchStart},
 		"POST /duplicates/search/stop":        {adminOnly, s.duplicateSearchStop},
+		"POST /duplicates/keep":               {adminOnly, s.duplicateKeep},
 		"POST /duplicates/{id}/resolve":       {adminOnly, s.duplicateResolve},
 		"POST /duplicates/{id}/apart":         {adminOnly, s.duplicateApart},
 		"DELETE /duplicates/apart":            {adminOnly, s.duplicateApartForget},
 		"GET /duplicates/resolutions":         {adminOnly, s.duplicateResolutions},
 		"DELETE /duplicates/resolutions/{id}": {adminOnly, s.duplicateResolutionDone},
+
+		"POST /tagging/read":              {adminOnly, s.tagsRead},
+		"POST /tagging/preview":           {adminOnly, s.tagsPreview},
+		"POST /tagging/save":              {adminOnly, s.tagsSave},
+		"POST /tagging/covers":            {adminOnly, s.tagsCover},
+		"POST /tagging/fingerprints":      {adminOnly, s.tagsFingerprints},
+		"POST /tagging/sounds":            {adminOnly, s.tagsSounds},
+		"POST /tagging/editions":          {adminOnly, s.tagsEditions},
+		"POST /tagging/editions/songs":    {adminOnly, s.tagsEditionSongs},
+		"POST /tagging/heard":             {adminOnly, s.tagsHeardThere},
+		"POST /tagging/libraries":         {adminOnly, s.tagsLibraries},
+		"POST /tagging/paths/example":     {adminOnly, s.pathsExample},
+		"POST /tagging/paths/preview":     {adminOnly, s.pathsPreview},
+		"POST /tagging/paths/rename":      {adminOnly, s.pathsRename},
+		"GET /tagging/albums":             {adminOnly, s.albumGaps},
+		"GET /tagging/steps":              {adminOnly, s.tidySteps},
+		"POST /tagging/steps":             {adminOnly, s.tidyChange},
+		"POST /tagging/steps/leave":       {adminOnly, s.tidyLeave},
+		"GET /tagging/steps/artists":      {adminOnly, s.tidyArtistsNamed},
+		"GET /tagging/steps/{step}/left":  {adminOnly, s.tidyLeft},
+		"GET /tagging/steps/versions":     {adminOnly, s.tidyVersions},
+		"GET /tagging/changes":            {adminOnly, s.tagChanges},
+		"GET /tagging/changes/{id}":       {adminOnly, s.tagChange},
+		"DELETE /tagging/calls/{id}":      {adminOnly, s.callCancel},
+		"GET /tagging/changes/{id}/files": {adminOnly, s.tagChangeFiles},
+		"GET /tagging/paths/plans/{list}": {adminOnly, s.pathsPlanned},
+		"POST /tagging/changes/{id}/undo": {adminOnly, s.tagUndo},
+
+		"GET /tagging/bulk":             {adminOnly, s.bulkStatus},
+		"DELETE /tagging/bulk":          {adminOnly, s.bulkDiscard},
+		"POST /tagging/bulk/search":     {adminOnly, s.bulkSearch},
+		"POST /tagging/bulk/stop":       {adminOnly, s.bulkStop},
+		"POST /tagging/bulk/resume":     {adminOnly, s.bulkResume},
+		"POST /tagging/bulk/write":      {adminOnly, s.bulkWrite},
+		"POST /tagging/bulk/undo":       {adminOnly, s.bulkUndo},
+		"POST /tagging/bulk/hardlinks":  {adminOnly, s.bulkHardlinks},
+		"POST /tagging/bulk/done":       {adminOnly, s.bulkDone},
+		"POST /tagging/bulk/split":      {adminOnly, s.bulkSplit},
+		"GET /tagging/bulk/albums/{id}": {adminOnly, s.bulkAlbum},
+
+		"GET /import":                  {adminOnly, s.importStatus},
+		"GET /import/albums/{id}":      {adminOnly, s.importAlbum},
+		"GET /import/songs/{id}/audio": {adminOnly, s.importAudio},
+		"POST /import/take":            {adminOnly, s.importTake},
+		"POST /import/stop":            {adminOnly, s.importStop},
+		"POST /import/join":            {adminOnly, s.importJoin},
+		"POST /import/apart":           {adminOnly, s.importApart},
+		"POST /import/split":           {adminOnly, s.importSplit},
+
+		"GET /sound-check":         {adminOnly, s.soundStatus},
+		"GET /sound-check/songs":   {adminOnly, s.soundOthers},
+		"POST /sound-check/start":  {adminOnly, s.soundStart},
+		"POST /sound-check/stop":   {adminOnly, s.soundStop},
+		"POST /sound-check/accept": {adminOnly, s.soundAccept},
+		"POST /sound-check/choose": {adminOnly, s.soundChoose},
+		"GET /tasks":               {adminOnly, s.tasks},
+
+		"GET /sorting":          {adminOnly, s.sortingStatus},
+		"DELETE /sorting":       {adminOnly, s.sortingDiscard},
+		"POST /sorting/start":   {adminOnly, s.sortingStart},
+		"POST /sorting/options": {adminOnly, s.sortingOptions},
+		"POST /sorting/choose":  {adminOnly, s.sortingChoose},
+		"POST /sorting/stop":    {adminOnly, s.sortingStop},
+		"POST /sorting/resume":  {adminOnly, s.sortingResume},
+		"POST /sorting/write":   {adminOnly, s.sortingWrite},
+		"POST /sorting/undo":    {adminOnly, s.sortingUndo},
 
 		"POST /take-in":     {adminOnly, s.takeInStart},
 		"GET /take-in/{id}": {adminOnly, s.takeInDownload},
@@ -240,6 +330,8 @@ const (
 	// KeyAppPassword is an app password where only a sign-in to Beacon
 	// is taken.
 	KeyAppPassword = "app_password"
+	// KeyTooManySongs is a sorting of more than one run takes.
+	KeyTooManySongs = "too_many_songs"
 	// KeyTooManyPasswords is an account with store.MaxAppPasswords.
 	KeyTooManyPasswords = "too_many_passwords"
 	// KeyAccountPassword is the account password chosen as an app's.
@@ -301,6 +393,11 @@ func (s *Server) serve(rt route, outside, forApps bool) http.Handler {
 			c = &caller{user: user, login: login}
 		}
 		body, err := rt.h(r, c)
+		if file, is := body.(audioFile); is && err == nil {
+			if err = file.serve(w, r); err == nil {
+				return
+			}
+		}
 		s.write(w, body, err)
 	})
 }
@@ -464,6 +561,7 @@ func (s *Server) measureStart(r *http.Request, c *caller) (any, error) {
 	if !req.Loudness && !req.Tempo {
 		return nil, badBody("nothing to measure")
 	}
+	// Beside a change to the files, its first album waits.
 	err := s.measure.Start(s.ctx, measure.Request{
 		AlbumIDs: req.Albums, Loudness: req.Loudness, Tempo: req.Tempo,
 		Overwrite: req.Overwrite, Hardlinks: req.Hardlinks,

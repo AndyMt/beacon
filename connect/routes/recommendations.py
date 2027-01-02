@@ -22,7 +22,7 @@ on the same terms, and album-bio from the album page.
 
 from fastapi import APIRouter, Depends, Query
 
-from core import artist_thumbs
+from core import artist_thumbs, mb_ask
 from core.auth import require_token
 from core.recommendations import (
     get_album_bio,
@@ -32,8 +32,12 @@ from core.recommendations import (
     get_artist_links_by_mbid,
     get_similar_artists,
 )
+from core.session import require_authenticated_session
 
-router = APIRouter(prefix="/recommendations", dependencies=[Depends(require_token)])
+router = APIRouter(
+    prefix="/recommendations",
+    dependencies=[Depends(require_token), Depends(require_authenticated_session)],
+)
 
 
 @router.get("/similar-artists")
@@ -65,8 +69,8 @@ async def artist_links_by_mbid(mbid: list[str] = Query(default=[])):
 
 
 @router.get("/artist-bio")
-async def artist_bio(name: str, lang: str = "en"):
-    bio = await get_artist_bio(name, lang)
+async def artist_bio(name: str, lang: str = "en", mbid: str = ""):
+    bio = await get_artist_bio(name, lang, mb_ask.mbid(mbid))
     return {"bio": bio}
 
 

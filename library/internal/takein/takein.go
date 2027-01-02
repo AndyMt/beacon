@@ -20,24 +20,23 @@ import (
 	"log/slog"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	_ "golang.org/x/image/webp"
-	"golang.org/x/sys/unix"
 
 	"github.com/mihaitom/beacon/library/internal/fsmove"
+	"github.com/mihaitom/beacon/library/internal/naming"
 	"github.com/mihaitom/beacon/library/internal/ondisk"
 	"github.com/mihaitom/beacon/library/internal/scanner"
 	"github.com/mihaitom/beacon/library/internal/store"
 	"github.com/mihaitom/beacon/library/internal/tags"
 	"github.com/mihaitom/beacon/library/internal/tagwrite"
+	"github.com/mihaitom/beacon/library/internal/task"
 )
 
 // Folder holds the files being written, at the top of their library: on the
@@ -114,7 +113,7 @@ func (r *Refusal) Error() string { return r.Why }
 // Why a download is not started.
 var (
 	ErrReadOnly   = errors.New("the library is read-only")
-	ErrNoSpace    = errors.New("not enough space")
+	ErrNoSpace    = ondisk.ErrNoSpace
 	ErrOutOfReach = errors.New("the library's folder is out of reach")
 )
 
@@ -181,6 +180,8 @@ type Download struct {
 	songs    []store.TakeInSong
 	// next is the first song not through yet.
 	next int
+	// since it was asked for.
+	since time.Time
 }
 
 // placedFile is a file put in place, matched until a scan has read it.
@@ -209,13 +210,14 @@ type Job struct {
 
 	mu        sync.Mutex
 	downloads []*Download
+	failed    task.Failures
 	// The files put in place since the start, by library.
 	placed map[int64][]placedFile
 }
 
 // New builds the job; written has the files put in place scanned.
 func New(s *store.Store, f Fetcher, written func(), log *slog.Logger) *Job {
-	return &Job{store: s, fetch: f, log: log, free: freeSpace, stall: stallWait, retry: retryWait,
+	return &Job{store: s, fetch: f, log: log, free: FreeSpace, stall: stallWait, retry: retryWait,
 		written: written, wake: make(chan struct{}, 1), placed: map[int64][]placedFile{}}
 }
 
@@ -297,7 +299,7 @@ func (j *Job) Queue(ctx context.Context, req Request) (Asked, error) {
 		return asked, ErrNoSpace
 	}
 	d := &Download{ID: store.NewID(), State: Waiting, ServerName: req.ServerName, Songs: len(songs),
-		Failed: []Failure{}, library: req.Library, username: req.Username, server: req.Server, songs: songs}
+		Failed: []Failure{}, library: req.Library, username: req.Username, server: req.Server, songs: songs, since: time.Now()}
 	j.mu.Lock()
 	j.downloads = append(j.downloads, d)
 	j.forget()
@@ -317,13 +319,18 @@ func (j *Job) Queue(ctx context.Context, req Request) (Asked, error) {
 // mounted, and the scan takes the library for one that lost every other
 // song.
 func (j *Job) reachable(ctx context.Context, lib store.Library) bool {
+	return Reachable(ctx, j.store, lib)
+}
+
+// Reachable is reachable for whoever else puts new files into a library.
+func Reachable(ctx context.Context, s *store.Store, lib store.Library) bool {
 	if ondisk.Reachable(lib.Path) {
 		return true
 	}
 	if fi, err := os.Stat(lib.Path); err != nil || !fi.IsDir() {
 		return false
 	}
-	has, err := j.store.HasSongs(ctx, lib.ID)
+	has, err := s.HasSongs(ctx, lib.ID)
 	return err == nil && !has
 }
 
@@ -419,6 +426,25 @@ func (j *Job) Run(ctx context.Context) {
 	}
 }
 
+// Tasks are the downloads not through yet, and those that lack songs.
+func (j *Job) Tasks() ([]task.Task, []task.Failure) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var out []task.Task
+	for _, d := range j.downloads {
+		if d.State == Finished {
+			continue
+		}
+		t := task.Task{ID: task.Download + ":" + d.ID, Kind: task.Download, Name: d.ServerName, Done: d.next, Total: d.Songs,
+			Unit: task.Songs, State: task.Running, Can: []string{}, Since: d.since}
+		if d.State == Waiting { // for the one before it
+			t.Wait(task.ForDownload)
+		}
+		out = append(out, t)
+	}
+	return out, j.failed.All()
+}
+
 func (j *Job) nextDownload() *Download {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -442,6 +468,9 @@ func (j *Job) run(ctx context.Context, d *Download) {
 		}
 		j.mu.Lock()
 		d.State, d.songs = Finished, nil
+		if len(d.Failed) > 0 && ctx.Err() == nil {
+			j.failed.Add(task.Failure{Kind: task.Download, Name: d.ServerName, Failed: len(d.Failed), Total: d.Songs, Unit: task.Songs})
+		}
 		j.forget()
 		j.mu.Unlock()
 	}()
@@ -533,7 +562,7 @@ func (j *Job) one(ctx context.Context, d *Download, index *store.TakeInIndex, so
 		return there, ""
 	}
 	tmp := filepath.Join(root, Folder, store.NewID()+"."+suffix)
-	if err := os.MkdirAll(filepath.Dir(tmp), 0o755); err != nil {
+	if err := fsmove.MakeDirs(filepath.Dir(tmp)); err != nil {
 		return failed, WhyWrite
 	}
 	defer os.Remove(tmp)
@@ -545,7 +574,7 @@ func (j *Job) one(ctx context.Context, d *Download, index *store.TakeInIndex, so
 			if final == "" {
 				return there, ""
 			}
-			j.cover(ctx, d, song, root, filepath.Dir(filepath.Join(root, filepath.FromSlash(final))))
+			j.cover(ctx, d, song, root, filepath.Dir(ondisk.Path(root, final)))
 			return done, ""
 		}
 	}
@@ -654,15 +683,19 @@ func (j *Job) place(d *Download, index *store.TakeInIndex, song store.TakeInSong
 	if index.Match("", own) != "" {
 		return "", "", nil
 	}
-	dst, err := fsmove.FreeName(filepath.Join(root, filepath.FromSlash(Target(t, song, suffix))), nil)
+	target, err := Target(d.library.Pattern, t, song, suffix)
+	if err != nil {
+		return "", WhyWrite, err
+	}
+	dst, err := fsmove.FreeName(ondisk.Path(root, target), nil)
 	if err != nil {
 		return "", WhyWrite, err
 	}
 	if final, err = filepath.Rel(root, dst); err != nil {
 		return "", WhyWrite, err
 	}
-	final = filepath.ToSlash(final)
-	if err := fsmove.NoReplace(tmp, dst); err != nil {
+	final = tags.NFC(filepath.ToSlash(final))
+	if err := fsmove.Place(tmp, dst); err != nil {
 		return "", WhyWrite, err
 	}
 	index.Add(d.server, song.Ref, own, final)
@@ -675,7 +708,7 @@ func (j *Job) place(d *Download, index *store.TakeInIndex, song store.TakeInSong
 
 // cover brings the album's picture along when its folder has none.
 func (j *Job) cover(ctx context.Context, d *Download, song store.TakeInSong, root, dir string) {
-	if song.CoverArt == "" || hasImage(dir) {
+	if song.CoverArt == "" || HasImage(dir) {
 		return
 	}
 	// A picture is small: as long as a song may stall, all of it.
@@ -710,7 +743,7 @@ func (j *Job) cover(ctx context.Context, d *Download, song store.TakeInSong, roo
 	}
 	if err == nil {
 		// Another song of the album may have brought one meanwhile: kept.
-		err = fsmove.NoReplace(tmp, filepath.Join(dir, "cover"+ext))
+		err = fsmove.Place(tmp, filepath.Join(dir, "cover"+ext))
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -745,7 +778,8 @@ func pictureSuffix(path string) (string, error) {
 
 var imageSuffixes = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true}
 
-func hasImage(dir string) bool {
+// HasImage says whether a folder has a picture of its own.
+func HasImage(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false
@@ -770,29 +804,38 @@ func cleanSuffix(s string) string {
 	return s
 }
 
-// Target is where a song goes in its library: a folder per album artist and
-// album, named from the file's own tags, the server's names only where a
-// tag is missing (Album Artist/Album (Year)/Disc-Track Title.ext).
-func Target(t tags.Track, s store.TakeInSong, suffix string) string {
-	artist := first(t.DisplayAlbumArtist, s.AlbumArtist)
-	if artist == "" && t.Compilation {
-		artist = "Various Artists"
+// Target is where a song goes in its library, by the library's pattern:
+// named from the file's own tags, the server's names only where a tag is
+// missing, and placeholders where both are.
+func Target(pattern string, t tags.Track, s store.TakeInSong, suffix string) (string, error) {
+	p, err := naming.Parse(pattern)
+	if err != nil {
+		return "", err
 	}
-	artist = first(artist, t.DisplayArtist, s.Artist, "Unknown Artist")
-	album := first(t.Album, s.Album, "Unknown Album")
-	if year := firstInt(t.Year, s.Year); year > 0 {
-		album = fmt.Sprintf("%s (%d)", album, year)
+	albumArtist := first(t.DisplayAlbumArtist, s.AlbumArtist)
+	if albumArtist == "" && t.Compilation {
+		albumArtist = tags.VariousArtists
 	}
-	name := first(t.Title, s.Title, "Untitled")
-	if track := firstInt(t.Track, s.Track); track > 0 {
-		if disc := firstInt(t.Disc, s.Disc); disc > 0 {
-			name = fmt.Sprintf("%d-%02d %s", disc, track, name)
-		} else {
-			name = fmt.Sprintf("%02d %s", track, name)
-		}
+	mainArtist := albumArtist
+	if t.DisplayAlbumArtist != "" {
+		mainArtist = t.MainAlbumArtist()
 	}
-	return path.Join(component(artist, "Unknown Artist"), component(album, "Unknown Album"),
-		component(name, "Untitled")+"."+suffix)
+	v := naming.Values{
+		naming.MainArtist:   mainArtist,
+		naming.AlbumArtist:  albumArtist,
+		naming.Artist:       first(t.DisplayArtist, s.Artist),
+		naming.Album:        first(t.Album, s.Album),
+		naming.Version:      t.AlbumVersion,
+		naming.Year:         naming.Number(firstInt(t.Year, s.Year)),
+		naming.OriginalYear: naming.Number(t.OriginalYear),
+		naming.Disc:         naming.Number(firstInt(t.Disc, s.Disc)),
+		naming.Track:        naming.TrackNumber(firstInt(t.Track, s.Track)),
+		naming.Title:        first(t.Title, s.Title),
+		naming.Genre:        first(t.Genres...),
+		naming.Type:         first(t.ReleaseTypes...),
+		naming.Format:       strings.ToUpper(suffix),
+	}
+	return p.PathAnyway(v) + "." + suffix, nil
 }
 
 func first(values ...string) string {
@@ -813,42 +856,5 @@ func firstInt(values ...int) int {
 	return 0
 }
 
-// maxComponent leaves room for "_1" and an extension within the 255 bytes
-// a name may have.
-const maxComponent = 200
-
-// component is one folder or file name: what no file system takes
-// replaced, no dot in front (the scanner skips such) or at the end, and
-// short enough.
-func component(s, fallback string) string {
-	s = tags.NFC(s)
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r < 0x20 || r == 0x7f:
-			continue
-		case strings.ContainsRune(`/\:*?"<>|`, r):
-			b.WriteRune('_')
-		default:
-			b.WriteRune(r)
-		}
-	}
-	s = strings.TrimSpace(strings.TrimLeft(b.String(), ". "))
-	for len(s) > maxComponent {
-		_, size := utf8.DecodeLastRuneInString(s)
-		s = s[:len(s)-size]
-	}
-	s = strings.TrimRight(s, ". ")
-	if s == "" {
-		return fallback
-	}
-	return s
-}
-
-func freeSpace(root string) (uint64, error) {
-	var st unix.Statfs_t
-	if err := unix.Statfs(root, &st); err != nil {
-		return 0, err
-	}
-	return st.Bavail * uint64(st.Bsize), nil
-}
+// FreeSpace are the bytes left where root lies.
+func FreeSpace(root string) (uint64, error) { return ondisk.Free(root) }

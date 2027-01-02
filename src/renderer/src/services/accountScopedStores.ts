@@ -25,7 +25,7 @@
  * chose on this device, the server pull is what it chose elsewhere, and
  * the server is the one allowed to win. */
 
-import { onAccountChange } from '@/services/accountKey'
+import { getAccountKey, onAccountChange } from '@/services/accountKey'
 import { isBackingOff } from '@/services/connect/pollGate'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
@@ -40,6 +40,7 @@ import { useEqualizerStore } from '@/stores/equalizer'
 import { useDeviceFormatsStore } from '@/stores/deviceFormats'
 import { useListenbrainzStore } from '@/stores/listenbrainz'
 import { useFanartStore } from '@/stores/fanart'
+import { useTidyStepsStore } from '@/stores/tidySteps'
 import { useMilkdropStore } from '@/stores/milkdrop'
 import { useDrawersStore } from '@/stores/drawers'
 import {
@@ -61,7 +62,7 @@ import { OPTIONAL_SONG_COLUMNS, type SongColumnKey } from '@/services/library/so
 import { parseLocale } from '@/i18n'
 import { adoptLocale, reloadLocaleForAccount } from '@/services/localeSetting'
 import { fetchAccountSettings } from '@/services/connect/accountSettings'
-import { clearCoverArtCache } from '@/services/connect/coverArtBatch'
+import { setCoverArtAccount } from '@/services/connect/coverArtBatch'
 import { forgetWhatWasReported } from '@/services/playback/nowPlayingReport'
 import { useExternalSourceStore } from '@/stores/externalSource'
 
@@ -144,6 +145,10 @@ async function pullAccountSettings(): Promise<void> {
       useFanartStore().setEnabled(remote.fanartEnabled)
     }
 
+    if (typeof remote.tidyStepsAway === 'boolean') {
+      useTidyStepsStore().setAway(remote.tidyStepsAway)
+    }
+
     if (remote.milkdrop && typeof remote.milkdrop === 'object') {
       useMilkdropStore().adopt(remote.milkdrop)
     }
@@ -223,8 +228,9 @@ export function initAccountScopedStores(): void {
   onAccountChange(() => {
     // Cover ids are only unique within one media server, so the artwork
     // this account is about to ask for must not be answered out of the
-    // previous one's cache.
-    clearCoverArtCache()
+    // previous one's cache. Also fires for the same account at every start,
+    // which keeps what it has on disk.
+    void setCoverArtAccount(getAccountKey())
     forgetWhatWasReported()
     usePlaylistSummariesStore().reset()
     useHomeStore().reset()
@@ -248,6 +254,7 @@ export function initAccountScopedStores(): void {
     useLibraryColumnsStore().reloadForAccount()
     useListenbrainzStore().reloadForAccount()
     useFanartStore().reloadForAccount()
+    useTidyStepsStore().reloadForAccount()
     useMilkdropStore().reloadForAccount()
     useGroupVolumeStore().reloadForAccount()
     // Needs the signed-in session, and which ones this session may

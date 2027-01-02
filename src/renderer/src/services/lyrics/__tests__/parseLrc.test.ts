@@ -1,9 +1,28 @@
 import { describe, expect, it } from 'vitest'
-import { fromStructuredLyrics, parseLyrics } from '../parseLrc'
+import { fromStructuredLyrics, parseLyrics, withCleanText } from '../parseLrc'
 
 const NUL = '\u0000'
 
 describe('fromStructuredLyrics', () => {
+  it('reads the word times a file has, also from lines kept with them as text', () => {
+    const value = '<00:10.00>Hello <00:10.50>there<00:11.00>' + NUL
+    const line = {
+      time: 10,
+      text: 'Hello there',
+      words: [
+        { from: 0, time: 10 },
+        { from: 6, time: 10.5 },
+      ],
+      ends: 11,
+    }
+    // The second time the line is sung at: these are not its words' times.
+    const again = { start: 40000, value }
+    const file = { lang: 'xxx', synced: true, line: [{ start: 10000, value }, again] }
+    expect(fromStructuredLyrics(file).lines).toEqual([line, { time: 40, text: 'Hello there' }])
+    expect(withCleanText([{ time: 10, text: value.replace(NUL, '') }])).toEqual([line])
+    expect(withCleanText([line])).toEqual([line])
+  })
+
   it('keeps timed lines in order, in seconds', () => {
     const parsed = fromStructuredLyrics({
       lang: 'xxx',
@@ -263,5 +282,165 @@ describe('spaces a line cannot wrap at', () => {
       line: [{ start: 1000, value: `Work${nbsp}it${nbsp}in${nbsp}place` }],
     } as Parameters<typeof fromStructuredLyrics>[0])
     expect(parsed.lines[0]!.text).toBe('Work it in place')
+  })
+})
+
+describe('word times', () => {
+  const line = (raw: string) => parseLyrics(raw).lines[0]!
+
+  it('keeps them apart from the text, each by where its word begins', () => {
+    const { text, words } = line(
+      "[00:06.05]<00:06.05>Hello, <00:08.90>it's <00:09.24>me <00:10.34>",
+    )
+    expect(text).toBe("Hello, it's me")
+    expect(words).toEqual([
+      { from: 0, time: 6.05 },
+      { from: 7, time: 8.9 },
+      { from: 12, time: 9.24 },
+    ])
+  })
+
+  it('takes syllables, a tag before the space and text without any', () => {
+    expect(line('[00:01.00] <00:01.00>won<00:01.40>der<00:02.00> wall').words).toEqual([
+      { from: 0, time: 1 },
+      { from: 3, time: 1.4 },
+      { from: 7, time: 2 },
+    ])
+    expect(line('[00:01.00]no times')).toEqual({ time: 1, text: 'no times' })
+  })
+
+  it('moves them along where a line is sung again', () => {
+    const { lines } = parseLyrics('[00:10.00][00:40.00]<00:10.00>oh <00:10.50>no')
+    expect(lines[1]!.words!.map(({ time }) => time)).toEqual([40, 40.5])
+  })
+
+  it('drops those that cannot be right, but not the line', () => {
+    const backwards = '[00:01.00]<00:03.00>a <00:02.00>b'
+    const early = '[00:05.00]<00:01.00>a <00:05.50>b'
+    expect(line(backwards)).toEqual({ time: 1, text: 'a b' })
+    expect(line(early)).toEqual({ time: 5, text: 'a b' })
+  })
+
+  it('keeps those of a line that another one is sung over, and when it ends', () => {
+    const { lines } = parseLyrics(
+      '[00:01.00]<00:01.00>a <00:05.00>b <00:06.00>\n[00:02.00]<00:02.00>(c) <00:03.00>',
+    )
+    expect(lines.map(({ words, ends }) => [words?.length, ends])).toEqual([
+      [2, 6],
+      [1, 3],
+    ])
+  })
+
+  it('takes a line to end with its last word where the source does not say', () => {
+    expect(line('[00:01.00]<00:01.00>a <00:05.00>b').ends).toBe(5)
+    const again = parseLyrics('[00:10.00][00:40.00]<00:10.00>oh <00:10.50>no <00:11.00>').lines
+    expect(again.map(({ ends }) => ends)).toEqual([11, 41])
+  })
+})
+
+// Written as escapes: in an editor the letters cannot be told apart.
+describe('Cyrillic letters that look like Latin ones', () => {
+  const text = (line: string) => parseLyrics(`[00:01.00]${line}`).lines[0]!.text
+
+  it.each([
+    ['inside a word', 'W\u0435 mak\u0435 it r\u0435al', 'We make it real'],
+    ['after an apostrophe', "it'\u0455 over", "it's over"],
+    ['as a whole word', '\u041c\u0443 \u0435\u0443\u0435\u0455 ar\u0435', 'My eyes are'],
+    [
+      'as a word of its own',
+      '\u0430 heart of \u0406ce and \u0406 know',
+      'a heart of Ice and I know',
+    ],
+  ])('become Latin %s', (_where, sheet, shown) => {
+    expect(text(sheet)).toBe(shown)
+  })
+
+  it.each([
+    ['a Russian line of nothing but twins', '\u0410\u0445, \u0430\u0445'],
+    ['a Russian line', '\u042f \u0438 \u0442\u044b, \u0430 \u043e\u043d\u0430'],
+    [
+      'a word of twins beside a Russian one',
+      'I say \u043e\u043d\u043e and \u0441\u043e\u0440 to you',
+    ],
+    [
+      'a lone letter beside a Russian word',
+      'Hello to you \u0430 \u043f\u0440\u0438\u0432\u0435\u0442',
+    ],
+    ['a word with other Cyrillic letters', 'the \u0436\u043e\u0440a song'],
+  ])('stay in %s', (_what, line) => {
+    expect(text(line)).toBe(line)
+  })
+
+  it('leave the word times where they were', () => {
+    const [line] = parseLyrics('[00:01.00]<00:01.00>W\u0435 <00:01.50>mak\u0435 <00:02.00>it').lines
+    expect(line).toEqual({
+      time: 1,
+      text: 'We make it',
+      words: [
+        { from: 0, time: 1 },
+        { from: 3, time: 1.5 },
+        { from: 8, time: 2 },
+      ],
+      ends: 2,
+    })
+  })
+
+  it('go from lyrics in the cache and in the file as well', () => {
+    expect(withCleanText([{ time: 1, text: 'mak\u0435' }])[0]!.text).toBe('make')
+    const file = { synced: true, line: [{ start: 1000, value: 'mak\u0435' }] }
+    expect(fromStructuredLyrics(file as never).lines[0]!.text).toBe('make')
+  })
+})
+
+// The same sheets as in connect/tests/test_lyrics.py: both sides have to
+// agree on which of these lines are sung.
+describe('a space before the colon, as French writes it', () => {
+  const texts = (sheet: string) => parseLyrics(sheet).lines.map((line) => line.text)
+
+  it('does not make a sung line a credit', () => {
+    expect(texts('[00:12.00]Elle me dit : viens danser\n[00:15.00]Encore')).toEqual([
+      'Elle me dit : viens danser',
+      'Encore',
+    ])
+    expect(texts('Elle me dit : viens danser\nEncore')).toHaveLength(2)
+  })
+
+  it('leaves a duet its lines', () => {
+    expect(texts('[00:12.00]Lui : Bonjour\n[00:15.00]Elle : Bonsoir')).toHaveLength(2)
+    expect(texts('Lui : Bonjour\nElle : Bonsoir')).toHaveLength(2)
+  })
+
+  it('never empties a sheet that runs through the song', () => {
+    expect(texts('[00:12.00]Music : la la\n[01:40.00]Music : la la la')).toHaveLength(2)
+  })
+
+  it('still takes known roles anywhere at the top, and any at the very start', () => {
+    expect(
+      texts('[00:00.00]Ukulele : X\n[00:04.00]Executive Producer : Y\n[00:12.00]First line'),
+    ).toEqual(['First line'])
+    expect(texts('混音工程师 : X\nComposer : Y\nFirst line')).toEqual(['First line'])
+  })
+})
+
+describe('sheets as they are in the wild', () => {
+  const read = (sheet: string) => parseLyrics(sheet).lines.map(({ time, text }) => [time, text])
+
+  it('takes a colon before the fraction for one, not for hours', () => {
+    expect(read('[00:10:50]First')).toEqual([[10.5, 'First']])
+  })
+
+  it('reads timestamps with spaces around them', () => {
+    expect(read(' [00:10.00] [00:40.00]Chorus')).toEqual([
+      [10, 'Chorus'],
+      [40, 'Chorus'],
+    ])
+  })
+
+  it('leaves the headers out of an untimed sheet, but not the parts of a song', () => {
+    const sheet = ['[ti:Song]', '[AR: Someone]', '[Chorus]', '[Chorus: Both]', 'La la']
+    const sung = ['[Chorus]', '[Chorus: Both]', 'La la']
+    expect(parseLyrics(sheet.join('\n')).lines.map(({ text }) => text)).toEqual(sung)
+    const file = { lang: 'xxx', synced: false, line: sheet.map((value) => ({ value })) }
+    expect(fromStructuredLyrics(file).lines.map(({ text }) => text)).toEqual(sung)
   })
 })

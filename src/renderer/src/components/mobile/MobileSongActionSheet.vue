@@ -17,29 +17,36 @@
         </div>
       </div>
       <!-- Opened on a queue row: what the desktop queue's context menu
-         - offers, for the song at that position rather than for the song. -->
-      <v-list v-if="!playlistPicker && inQueue" density="compact">
-        <v-list-subheader v-if="isLockedNext">{{ $t('queue.nextLocked') }}</v-list-subheader>
-        <v-list-item :disabled="isCurrent" @click="queuePlay">
-          <template #prepend><v-icon icon="mdi-play" /></template>
-          <v-list-item-title>{{ $t('library.play') }}</v-list-item-title>
-        </v-list-item>
-        <v-list-item :disabled="!canMove('next')" @click="queueMove('next')">
-          <template #prepend><v-icon icon="mdi-skip-next-outline" /></template>
-          <v-list-item-title>
-            {{
-              playbackStore.lockedNextIndex >= 0 ? $t('queue.moveAfterNext') : $t('queue.moveNext')
-            }}
-          </v-list-item-title>
-        </v-list-item>
-        <v-list-item :disabled="!canMove('end')" @click="queueMove('end')">
-          <template #prepend><v-icon icon="mdi-arrow-collapse-down" /></template>
-          <v-list-item-title>{{ $t('queue.moveToEnd') }}</v-list-item-title>
-        </v-list-item>
-        <v-list-item :disabled="isCurrent || isLockedNext" @click="queueRemove">
-          <template #prepend><v-icon icon="mdi-playlist-remove" /></template>
-          <v-list-item-title>{{ $t('queue.remove') }}</v-list-item-title>
-        </v-list-item>
+         - offers, for the song at that position rather than for the song.
+         - On Now Playing the same without the queue's own: the song there is
+         - the one playing. -->
+      <v-list v-if="!playlistPicker && (inQueue || nowPlaying)" density="compact">
+        <template v-if="inQueue">
+          <v-list-subheader v-if="isLockedNext">{{ $t('queue.nextLocked') }}</v-list-subheader>
+          <v-list-item :disabled="isCurrent" @click="queuePlay">
+            <template #prepend><v-icon icon="mdi-play" /></template>
+            <v-list-item-title>{{ $t('library.play') }}</v-list-item-title>
+          </v-list-item>
+          <mix-in-items :queue-index="queueIndex" icon-size="default" @mix-in="mixIn" />
+          <v-list-item :disabled="!canMove('next')" @click="queueMove('next')">
+            <template #prepend><v-icon icon="mdi-skip-next-outline" /></template>
+            <v-list-item-title>
+              {{
+                playbackStore.lockedNextIndex >= 0
+                  ? $t('queue.moveAfterNext')
+                  : $t('queue.moveNext')
+              }}
+            </v-list-item-title>
+          </v-list-item>
+          <v-list-item :disabled="!canMove('end')" @click="queueMove('end')">
+            <template #prepend><v-icon icon="mdi-arrow-collapse-down" /></template>
+            <v-list-item-title>{{ $t('queue.moveToEnd') }}</v-list-item-title>
+          </v-list-item>
+          <v-list-item :disabled="isCurrent || isLockedNext" @click="queueRemove">
+            <template #prepend><v-icon icon="mdi-playlist-remove" /></template>
+            <v-list-item-title>{{ $t('queue.remove') }}</v-list-item-title>
+          </v-list-item>
+        </template>
         <v-list-item v-if="authStore.capabilities.songRadio" @click="startSongRadio">
           <template #prepend><v-icon icon="mdi-radio-tower" /></template>
           <v-list-item-title>{{ $t('library.songRadio') }}</v-list-item-title>
@@ -103,6 +110,7 @@
           <template #prepend><v-icon icon="mdi-skip-next-outline" /></template>
           <v-list-item-title>{{ $t('library.playNext') }}</v-list-item-title>
         </v-list-item>
+        <mix-in-items icon-size="default" @mix-in="mixIn" />
         <v-list-item v-if="authStore.capabilities.songRadio" @click="startSongRadio">
           <template #prepend><v-icon icon="mdi-radio-tower" /></template>
           <v-list-item-title>{{ $t('library.songRadio') }}</v-list-item-title>
@@ -165,6 +173,7 @@
 <script lang="ts">
 import ArtistCredit from '@/components/library/ArtistCredit.vue'
 import CoverArt from '@/components/library/CoverArt.vue'
+import MixInItems from '@/components/library/MixInItems.vue'
 import { serverOf } from '@/services/serverIds'
 import { useLibraryStore, type PlaylistChoice } from '@/stores/library'
 import { usePlaybackStore, type QueueMoveTarget } from '@/stores/playback'
@@ -172,11 +181,12 @@ import { useAuthStore } from '@/stores/auth'
 import { useAudioMuseStore } from '@/stores/audiomuse'
 import { canPathTo, playDiscoveryRadio, playPathTo } from '@/services/playback/sonicActions'
 import type { Song } from '@/types/library'
+import type { MixInKind } from '@/stores/transitions'
 import type { CreditPart } from '@/services/artistCredits'
 
 export default {
   name: 'MobileSongActionSheet',
-  components: { ArtistCredit, CoverArt },
+  components: { ArtistCredit, CoverArt, MixInItems },
   props: {
     modelValue: {
       type: Boolean,
@@ -198,6 +208,11 @@ export default {
       type: Number,
       default: -1,
     },
+    /** Opened from Now Playing, on the song that is playing. */
+    nowPlaying: {
+      type: Boolean,
+      default: false,
+    },
   },
   emits: ['update:modelValue', 'remove'],
   data() {
@@ -213,7 +228,7 @@ export default {
     artistTargets(): CreditPart[] {
       if (!this.song) return []
       return useLibraryStore()
-        .artistCredit(this.song.artist, this.song.artistId)
+        .artistCredit(this.song.artist, this.song.artistId, this.song.credits)
         .filter((part) => part.id)
     },
     playlistChoices(): PlaylistChoice[] {
@@ -235,7 +250,7 @@ export default {
       return this.queueIndex === this.playbackStore.currentIndex
     },
     isLockedNext(): boolean {
-      return this.queueIndex === this.playbackStore.lockedNextIndex
+      return this.playbackStore.lockedIndexes.includes(this.queueIndex)
     },
   },
   watch: {
@@ -260,6 +275,12 @@ export default {
     },
     queuePlay() {
       this.act(() => this.playbackStore.playAtIndex(this.queueIndex))
+    },
+    mixIn(kind: MixInKind) {
+      const song = this.song
+      if (!song) return
+      const pick = this.inQueue ? this.queueIndex : [song]
+      this.act(() => this.playbackStore.mixIn(pick, kind))
     },
     queueMove(where: QueueMoveTarget) {
       this.act(() => this.playbackStore.moveInQueue(this.queueIndex, where))

@@ -51,6 +51,7 @@ from media import (
 from media.base import UnknownServer
 from media.dispatch import subsonic_call
 from media.login_errors import LoginFailed
+from media.plex import PlexLogin
 
 # conftest.py replaces them for everybody else.
 _PINGS = {c: c.ping for c in (SubsonicClient, JellyfinClient, PlexClient)}
@@ -217,6 +218,7 @@ def session(main_server):
     state.account_server_url = main_server.url
     state.account_username = "alice"
     registry._sessions["test-session"] = state
+    registry.let_in("test-session", state)
     yield state
     registry._sessions.pop("test-session", None)
 
@@ -487,6 +489,30 @@ def test_an_expired_login_never_looks_like_beacons_own(browser, key, other_serve
     for endpoint in ("getSong", "stream", "getCoverArt"):
         assert _rest(browser, endpoint, id=f"srv:{key}:42").status_code not in (401, 403)
     _rest(browser, "getSong", id=f"srv:{key}:42")
+    assert _state(browser) == "sign_in"
+
+
+def _too_many_tries(path):
+    message = "too many wrong passwords - try again in a few minutes"
+    return FakeNavidrome._envelope(status="failed", error={"code": 40, "message": message})
+
+
+@pytest.mark.parametrize("how", ["getSong", "stream", "check"])
+def test_a_server_checking_no_login_does_not_ask_for_a_new_one(browser, key, other_server, how):
+    def ask():
+        if how == "check":
+            browser.get("/linked-servers", params={"check": True})
+        else:
+            _rest(browser, how, id=f"srv:{key}:42")
+
+    other_server.answer = _too_many_tries
+    ask()
+    assert _state(browser) == "unreachable"
+    # A login that is wrong brings this about itself, and stays the reason.
+    other_server.answer = lambda path: Response(status_code=401)
+    ask()
+    other_server.answer = _too_many_tries
+    ask()
     assert _state(browser) == "sign_in"
 
 
@@ -952,14 +978,17 @@ async def test_jellyfin_and_plex_are_known_by_their_own_id(monkeypatch, session,
     monkeypatch.setattr(linked_servers, "_settled", lambda kind, url: url)
     monkeypatch.setattr(linked_servers, "resolve_account", account)
     first = await linked_servers.link(
-        session, LinkedServer("", "", server_type, "http://a.example", "token")
+        session, LinkedServer("", "", server_type, "http://a.example", "token"), asked_by=""
     )
     with pytest.raises(LinkRefused, match="already_linked"):
         await linked_servers.link(
-            session, LinkedServer("", "", server_type, "http://b.example", "token")
+            session, LinkedServer("", "", server_type, "http://b.example", "token"), asked_by=""
         )
     again = await linked_servers.link(
-        session, LinkedServer("", "", server_type, "http://b.example", "token"), first.key
+        session,
+        LinkedServer("", "", server_type, "http://b.example", "token"),
+        first.key,
+        asked_by="",
     )
     assert again.key == first.key
 
@@ -967,7 +996,7 @@ async def test_jellyfin_and_plex_are_known_by_their_own_id(monkeypatch, session,
     session.media = main("http://c.example", token="t")
     with pytest.raises(LinkRefused, match="main_server"):
         await linked_servers.link(
-            session, LinkedServer("", "", server_type, "http://d.example", "token")
+            session, LinkedServer("", "", server_type, "http://d.example", "token"), asked_by=""
         )
 
 
@@ -983,18 +1012,76 @@ async def test_a_plex_login_is_named_by_plex_tv(monkeypatch, session, account_to
         return ResolvedAccount("", False, False, "plex://server-1")
 
     def at_plex_tv(account_token, server_token):
-        return "sam" if (account_token, server_token) == ("acct", "token") else ""
+        known = (account_token, server_token) == ("acct", "token")
+        return PlexLogin("sam", "server-1", False) if known else None
 
     monkeypatch.setattr(linked_servers, "_identity", identity)
     monkeypatch.setattr(linked_servers, "_settled", lambda kind, url: url)
     monkeypatch.setattr(linked_servers, "resolve_account", account)
-    monkeypatch.setattr(linked_servers, "account_username_for_server_token", at_plex_tv)
+    monkeypatch.setattr(linked_servers, "login_behind_server_token", at_plex_tv)
     await linked_servers.link(
         session,
         LinkedServer("", "", "plex", "http://a.example", "token"),
         plex_account_token=account_token,
+        asked_by="",
     )
     assert cast_permissions.known_plex_account("token", "plex://server-1") == remembered
+
+
+def test_wrong_passwords_are_limited_when_linking_too(browser, other_server, monkeypatch):
+    def link(n, **login):
+        browser.headers["X-Forwarded-For"] = f"192.0.2.{n}"
+        return _link(browser, other_server.url, **login).json()
+
+    def wrong(n):
+        # Counted for the name in the login, whatever the request calls it.
+        return link(n, credential=f"u=bob&t=wrong{n}&s=salt", username=f"name{n}")
+
+    assert [wrong(n)["reason"] for n in range(12)] == ["rejected"] * 12
+    monkeypatch.setattr(auth, "HOSTED", True)
+    assert [wrong(n)["reason"] for n in range(12, 22)] == ["rejected"] * 10
+    assert link(99)["reason"] == "too_many_tries"
+    assert not any(("t", "linkedtoken") in params for params in other_server.asked("ping"))
+
+
+def test_linking_a_jellyfin_limits_passwords_but_not_the_tokens_it_gave(
+    browser, session, monkeypatch
+):
+    tokens = (f"token{n}" for n in range(100))
+
+    def by_name(url, username, password):
+        if password != "right":
+            raise LoginFailed("rejected")
+        return {"token": next(tokens), "user_id": "u"}
+
+    async def identity(media):
+        return "server-1"
+
+    approved = {"token": "approved", "user_id": "u", "username": "bob"}
+    for name, value in {
+        "_settled": lambda kind, url: url,
+        "_identity": identity,
+        "authenticate_by_name": by_name,
+        "check_quick_connect_authenticated": lambda url, secret: True,
+        "authenticate_with_quick_connect": lambda url, secret: approved,
+    }.items():
+        monkeypatch.setattr(linked_servers, name, value)
+    monkeypatch.setattr(auth, "HOSTED", True)
+    monkeypatch.setattr(JellyfinClient, "ping", lambda self: True)
+    url = "http://127.0.0.1:1"
+
+    def link(**login):
+        return _link(browser, url, server_type="jellyfin", **{"credential": "", **login})
+
+    assert link(password="right").status_code == 200
+    for n in range(10):
+        assert link(password=f"wrong{n}").json()["reason"] == "rejected"
+    assert link(password="another").json()["reason"] == "too_many_tries"
+    assert link(credential="unknown").json()["reason"] == "too_many_tries"
+    # Taken, and only then found to be linked already.
+    assert link(password="right").json()["reason"] == "already_linked"
+    browser.post("/linked-servers/quickconnect/connect", json={"url": url, "secret": "s"})
+    assert link(credential="approved").json()["reason"] == "already_linked"
 
 
 # ── party guests ─────────────────────────────────────────────────────────────

@@ -22,7 +22,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from core import login_access, media_gate, media_login
+from core import allowed_servers, login_access, login_tries, media_gate, media_login
 from core.auth import require_token
 from media.jellyfin import (
     authenticate_by_name,
@@ -53,7 +53,9 @@ def _address(url: str, access: dict | None) -> str:
 
 
 async def _entered_access(req: _ServerRequest, username: str = "", password: str = ""):
-    """(access, device key) for this login, see media_login.access_for()."""
+    """(access, device key) for this login, see media_login.access_for().
+    Every route here starts with it, before it asks the server anything."""
+    await asyncio.to_thread(allowed_servers.check, "jellyfin", req.url)
     if req.access and media_login.server_locked():
         raise HTTPException(
             status_code=403, detail="This deployment does not allow an access of one's own"
@@ -68,6 +70,7 @@ async def _with_access_key(
 ) -> dict:
     """Jellyfin has accepted the login, so the access is kept for it here:
     /config only gets the token and could not seal it with the password."""
+    login_tries.issued("jellyfin", req.url, result["token"])
     if access and not key and username:
         key = await asyncio.to_thread(
             login_access.store, "jellyfin", req.url, username, password, access
@@ -81,11 +84,19 @@ class JellyfinLoginRequest(_ServerRequest):
 
 
 @router.post("/jellyfin/login")
-async def jellyfin_login(req: JellyfinLoginRequest):
+async def jellyfin_login(
+    req: JellyfinLoginRequest, client: str = Depends(login_tries.client_address)
+):
     access, key = await _entered_access(req, req.username, req.password)
     try:
         result = await asyncio.to_thread(
-            authenticate_by_name, _address(req.url, access), req.username, req.password
+            login_tries.guarded,
+            lambda: authenticate_by_name(_address(req.url, access), req.username, req.password),
+            client,
+            "jellyfin",
+            req.url,
+            req.username,
+            req.password,
         )
     except Exception as e:
         logger.warning(f"[jellyfin-login] {req.url} failed: {e}")

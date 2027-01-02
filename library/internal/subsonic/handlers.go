@@ -1,7 +1,6 @@
 package subsonic
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"mime"
@@ -273,7 +272,7 @@ func (s *Server) stream(ctx context.Context, r *request) (*Response, error) {
 	if !download {
 		q := transcode.Request{
 			Format: r.str("format"), MaxKbps: max(r.intOr("maxBitRate", 0), 0),
-			Suffix: song.Suffix, Kbps: song.BitRate,
+			Suffix: song.Suffix, Kbps: song.BitRate, Channels: song.Channels,
 		}
 		if r.login != nil && !r.login.ForBeacon {
 			q.AppFormat, q.AppMaxKbps = r.login.StreamFormat, r.login.StreamMaxKbps
@@ -327,86 +326,6 @@ func (s *Server) getCoverArt(ctx context.Context, r *request) (*Response, error)
 	r.w.Header().Set("Content-Type", img.ContentType)
 	r.w.Write(img.Data)
 	return nil, errAnswered
-}
-
-func (s *Server) getLyricsBySongID(ctx context.Context, r *request) (*Response, error) {
-	id, err := r.required("id")
-	if err != nil {
-		return nil, err
-	}
-	lyrics, err := s.songLyrics(ctx, id, r.libs)
-	if err != nil {
-		return nil, err
-	}
-	song, err := s.store.Song(ctx, id, r.libs)
-	if err != nil {
-		return nil, err
-	}
-	resp := s.envelope()
-	resp.LyricsList = &LyricsList{}
-	// The song's own artist and title where the lyrics name none, as
-	// Navidrome.
-	for _, l := range lyrics {
-		sl := StructuredLyrics{Lang: l.Lang, Synced: l.Synced, Offset: l.Offset,
-			DisplayArtist: cmp.Or(l.DisplayArtist, song.Artist), DisplayTitle: cmp.Or(l.DisplayTitle, song.Title), Line: []Line{}}
-		for _, line := range l.Lines {
-			sl.Line = append(sl.Line, Line{Start: line.Start, Value: line.Value})
-		}
-		resp.LyricsList.StructuredLyrics = append(resp.LyricsList.StructuredLyrics, sl)
-	}
-	return resp, nil
-}
-
-// songLyrics reads a song's lyrics in Navidrome's default order: a .lrc
-// next to the file, a .txt, then the tag.
-func (s *Server) songLyrics(ctx context.Context, id string, libs store.Libraries) ([]tags.Lyrics, error) {
-	tag, libPath, rel, err := s.store.SongLyrics(ctx, id, libs)
-	if err != nil {
-		return nil, err
-	}
-	base := strings.TrimSuffix(rel, path.Ext(rel))
-	for _, ext := range []string{".lrc", ".txt"} {
-		if data, err := os.ReadFile(ondisk.Path(libPath, base+ext)); err == nil {
-			if l, ok := tags.ParseLyrics(string(data)); ok {
-				return []tags.Lyrics{l}, nil
-			}
-		}
-	}
-	if l, ok := tags.ParseLyrics(tag); ok {
-		return []tags.Lyrics{l}, nil
-	}
-	return nil, nil
-}
-
-// getLyrics is the older call, by artist and title: it answers from the
-// first song that fits and has lyrics.
-func (s *Server) getLyrics(ctx context.Context, r *request) (*Response, error) {
-	resp := s.envelope()
-	resp.Lyrics = &Lyrics{}
-	artist, title := r.str("artist"), r.str("title")
-	if title == "" {
-		return resp, nil
-	}
-	_, _, songs, err := s.store.SearchAll(ctx, store.Search{Query: title, SongCount: 20}, r.libs)
-	if err != nil {
-		return nil, err
-	}
-	for _, song := range songs {
-		if !strings.EqualFold(song.Title, title) || (artist != "" && !strings.EqualFold(song.Artist, artist)) {
-			continue
-		}
-		lyrics, err := s.songLyrics(ctx, song.ID, r.libs)
-		if err != nil || len(lyrics) == 0 {
-			continue
-		}
-		var lines []string
-		for _, l := range lyrics[0].Lines {
-			lines = append(lines, l.Value)
-		}
-		resp.Lyrics = &Lyrics{Artist: song.Artist, Title: song.Title, Value: strings.Join(lines, "\n")}
-		break
-	}
-	return resp, nil
 }
 
 func (s *Server) getUser(ctx context.Context, r *request) (*Response, error) {
@@ -570,7 +489,7 @@ func artistID3(a *store.Artist) ArtistID3 {
 	return ArtistID3{
 		ID: a.ID, Name: a.Name, CoverArt: a.CoverArt, AlbumCount: a.AlbumCount,
 		OpenSubsonicArtistID3: &OpenSubsonicArtistID3{
-			MusicBrainzID: a.MBID, SortName: a.OrderName,
+			MusicBrainzID: a.MBID, SortName: a.OrderName, Disambiguation: a.Note,
 		},
 	}
 }

@@ -11,6 +11,7 @@ import { RemoteAgentEventSource } from '@/services/remoteControl/agent'
 import { makeSong, makeStatus } from './fixtures'
 import { useRadioMetadataStore } from '../radioMetadata'
 import { usePartyStore } from '../party'
+import { useLyricsStore } from '../lyrics'
 import { useAppearanceStore } from '../appearance'
 
 vi.mock('@/services/remoteControl/http', async (importOriginal) => {
@@ -290,6 +291,39 @@ describe('remoteControl store', () => {
       await vi.advanceTimersByTimeAsync(300)
 
       expect(remoteHttp.pushRemoteState).toHaveBeenCalledTimes(1)
+    })
+
+    it('tells the phone of a corrected lyrics timing, in a pause as well', async () => {
+      vi.useFakeTimers()
+      await keyMade(useRemoteControlStore())
+      usePlaybackStore().setQueue([makeSong('a')], 0)
+      const lyrics = useLyricsStore()
+      lyrics.$patch({ songId: 'a', lines: [{ time: 1, text: 'oh no' }] })
+      await vi.advanceTimersByTimeAsync(300)
+      const sent = () =>
+        vi.mocked(remoteHttp.pushRemoteState).mock.lastCall![0] as Record<string, unknown>
+      const before = sent()
+      expect(before.lyrics_key).toEqual(expect.any(String))
+      // Guests are only told once connect has them.
+      expect(before.party_lyrics_key).toBeNull()
+
+      lyrics.offset = 1
+      await vi.advanceTimersByTimeAsync(300)
+      expect(sent().lyrics_key).not.toBe(before.lyrics_key)
+    })
+
+    it('tells the phone of a heart set on a song in a pause', async () => {
+      vi.useFakeTimers()
+      await keyMade(useRemoteControlStore())
+      const playback = usePlaybackStore()
+      playback.setQueue([makeSong('a'), makeSong('b')], 0)
+      await vi.advanceTimersByTimeAsync(300)
+
+      playback.queue[1]!.starred = true
+      await vi.advanceTimersByTimeAsync(300)
+
+      const sent = vi.mocked(remoteHttp.pushRemoteState).mock.lastCall![0]
+      expect(sent).toMatchObject({ queue: [{ starred: false }, { starred: true }] })
     })
 
     it('sends the phone the new colours when the theme changes here', async () => {
@@ -663,6 +697,28 @@ describe('remoteControl store', () => {
       >
       expect(snapshot.current_song).toMatchObject({ id: 'a', title: 'Track A' })
       expect(snapshot.queue).toEqual([expect.objectContaining({ id: 'a' })])
+    })
+
+    it('sends the song waiting to fade in beside the one heard, once it is known when', async () => {
+      const store = await enableStore()
+      const playback = usePlaybackStore()
+      playback.setQueue([makeSong('a'), makeSong('b', { title: 'Picked' })], 1)
+      const pushed = async () => {
+        vi.mocked(remoteHttp.pushRemoteState).mockClear()
+        store.reportDeviceVolume(0)
+        await vi.waitFor(() => expect(remoteHttp.pushRemoteState).toHaveBeenCalled())
+        return vi.mocked(remoteHttp.pushRemoteState).mock.calls.at(-1)![0]
+      }
+
+      playback.fadingOut = { song: makeSong('a'), startsIn: null }
+      expect(await pushed()).toMatchObject({ fading_in: null })
+      playback.fadingOut = { song: makeSong('a'), startsIn: 11.2 }
+      expect(await pushed()).toMatchObject({
+        current_song: { id: 'a' },
+        fading_in: { title: 'Picked', starts_in: 11.2 },
+        queue_index: 0,
+        queue_position: 1,
+      })
     })
 
     it('carries the read-only party status for Home Assistant', async () => {

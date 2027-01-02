@@ -10,6 +10,10 @@ export interface LyricsQuery {
   isrc?: string[]
 }
 
+/** Asks for the words' own times as well, where a source has them; without
+ * it connect leaves them out, for clients that would show them as text. */
+const WITH_WORDS = { words: 'true' }
+
 function buildParams(query: LyricsQuery, extra: Record<string, string> = {}): URLSearchParams {
   const params = new URLSearchParams(extra)
   if (query.name) params.set('name', query.name)
@@ -33,8 +37,23 @@ export async function autoLyrics(
   query: LyricsQuery,
   sources?: string[],
 ): Promise<AutoLyricsResult | null> {
-  const params = buildParams(query, sources?.length ? { sources: sources.join(',') } : {})
+  const params = buildParams(query, {
+    ...WITH_WORDS,
+    ...(sources?.length ? { sources: sources.join(',') } : {}),
+  })
   return fetchConnect<AutoLyricsResult | null>(`/lyrics/auto?${params.toString()}`)
+}
+
+/** A sheet with word times that can take the place of `current`, the one the
+ * song has shown so far (/lyrics/words-instead). Null when there is none;
+ * throws when that could not be found out. */
+export async function wordTimedInstead(
+  query: LyricsQuery,
+  current: { source: string; id: string },
+  sources: string[],
+): Promise<AutoLyricsResult | null> {
+  const params = buildParams(query, { ...current, sources: sources.join(',') })
+  return fetchConnect<AutoLyricsResult | null>(`/lyrics/words-instead?${params.toString()}`)
 }
 
 /** Per-source candidate lists (/lyrics/search) — what the "pick a different
@@ -55,6 +74,6 @@ export async function searchLyrics(
  * Answers are cached connect-side for 30 days (see routes/lyrics.py), so
  * going back to a candidate already tried costs nothing. */
 export async function getLyricsByRemoteId(source: string, id: string): Promise<string | null> {
-  const params = new URLSearchParams({ source, id })
+  const params = new URLSearchParams({ source, id, ...WITH_WORDS })
   return fetchConnect<string | null>(`/lyrics/by-remote-id?${params.toString()}`)
 }

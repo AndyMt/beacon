@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"github.com/mihaitom/beacon/library/internal/duplicates"
 	"github.com/mihaitom/beacon/library/internal/scanner"
 	"github.com/mihaitom/beacon/library/internal/store"
+	"github.com/mihaitom/beacon/library/internal/tagging"
 )
 
 // MissingSong is one song in GET /library/v1/missing.
@@ -46,8 +48,10 @@ type MissingList struct {
 	// Of Total, the songs that wait for their plays to be sent on.
 	Waiting int `json:"waiting"`
 	// What removing all of them would take along, the waiting ones left out.
-	Removable Held          `json:"removable"`
-	Songs     []MissingSong `json:"songs"`
+	Removable Held `json:"removable"`
+	// State stands for all of them, for MissingRemove.
+	State string        `json:"state"`
+	Songs []MissingSong `json:"songs"`
 }
 
 // MissingRemove is the body of POST /library/v1/missing/remove: the songs
@@ -57,6 +61,8 @@ type MissingRemove struct {
 	IDs     []string `json:"ids"`
 	All     bool     `json:"all"`
 	Library int64    `json:"library"`
+	// State, with all, is the list's that was agreed to.
+	State string `json:"state"`
 }
 
 // MissingRemoved answers it.
@@ -75,11 +81,18 @@ func (s *Server) missingList(r *http.Request, _ *caller) (any, error) {
 	if err != nil || limit <= 0 || limit > missingPage {
 		limit = missingPage
 	}
+	// First: a song missed in between then has the removal refused, and not
+	// go unseen.
+	all, err := s.store.MissingIDs(r.Context(), library)
+	if err != nil {
+		return nil, err
+	}
 	page, err := s.store.MissingSongs(r.Context(), library, max(offset, 0), limit)
 	if err != nil {
 		return nil, err
 	}
 	out := MissingList{Total: page.Total, Waiting: page.Waiting, Removable: heldOf(page.Removable),
+		State: stateOf(all),
 		Songs: make([]MissingSong, len(page.Songs))}
 	for i, m := range page.Songs {
 		out.Songs[i] = MissingSong{ID: m.ID, Path: m.Path, Title: m.Title, Artist: m.Artist, Album: m.Album,
@@ -90,32 +103,44 @@ func (s *Server) missingList(r *http.Request, _ *caller) (any, error) {
 }
 
 // missingRemove forgets missing songs for good, never while a scan runs:
-// it holds the songs it found by id and would write over the removal.
+// it holds the songs it found by id and would write over the removal. All of
+// them are those missing when it is asked for, never what the scan it waits
+// for finds gone.
 func (s *Server) missingRemove(r *http.Request, _ *caller) (any, error) {
 	var req MissingRemove
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	var out MissingRemoved
-	remove := func() (err error) {
-		out.Removed, out.Waiting, err = s.store.RemoveMissing(r.Context(), req.IDs, req.All, req.Library)
-		return err
+	ids := req.IDs
+	settle := func() (err error) {
+		if !req.All {
+			return nil
+		}
+		if ids, err = s.store.MissingIDs(s.ctx, req.Library); err != nil {
+			return err
+		}
+		return stillAgreed(req.State, ids)
 	}
-	var err error
-	if s.setup.WhileIdle != nil {
-		err = s.setup.WhileIdle(remove)
-	} else {
-		err = remove()
+	return s.settledInTurn(r, s.whileIdle, missingRefusal, settle, func(_ context.Context, guard tagging.Guard) (any, error) {
+		var out MissingRemoved
+		err := guard(func() (err error) {
+			out.Removed, out.Waiting, err = s.store.RemoveMissing(s.ctx, ids, false, req.Library)
+			return err
+		})
+		return out, err
+	})
+}
+
+func missingRefusal(err error) error {
+	switch {
+	case isBusy(err):
+		return &Error{Status: http.StatusConflict, Key: KeyBusy}
+	case errors.Is(err, store.ErrNotFound):
+		return &Error{Status: http.StatusNotFound, Key: KeyNotFound}
+	case errors.Is(err, store.ErrSuccessorGone):
+		return &Error{Status: http.StatusConflict, Key: KeySuccessorGone}
 	}
-	// A scan, or the duplicates resolver moving one of the songs: both
-	// are over in a moment.
-	if errors.Is(err, scanner.ErrBusy) || errors.Is(err, store.ErrMoving) {
-		return nil, &Error{Status: http.StatusConflict, Key: KeyBusy}
-	}
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return err
 }
 
 // Successor is a present song offered to take a missing one's place.
@@ -185,8 +210,8 @@ type TakeOverRequest struct {
 const KeySuccessorGone = "successor_gone"
 
 // missingTakeOver hands a missing song's history to a present song and
-// removes it: refused, as resolving duplicates is, while a scan, a
-// measuring, a duplicate search or another decision runs. It answers as a resolve does, so connect
+// removes it: never beside a scan, an album being measured, a duplicate
+// search or another decision. It answers as a resolve does, so connect
 // carries its plays the same way.
 func (s *Server) missingTakeOver(r *http.Request, _ *caller) (any, error) {
 	var req TakeOverRequest
@@ -196,47 +221,58 @@ func (s *Server) missingTakeOver(r *http.Request, _ *caller) (any, error) {
 	if req.Song == "" {
 		return nil, badBody("song is missing")
 	}
-	if s.measure.Status().Running {
-		return nil, &Error{Status: http.StatusConflict, Key: KeyBusy}
-	}
 	missingID := r.PathValue("id")
-	var kept store.DuplicateSong
-	take := func() error {
-		found, err := s.store.PresentSongs(r.Context(), []string{req.Song})
+	return s.inTurn(r, s.tagGuard, missingRefusal, func(_ context.Context, guard tagging.Guard) (any, error) {
+		var kept store.DuplicateSong
+		err := guard(func() error {
+			found, err := s.store.PresentSongs(s.ctx, []string{req.Song})
+			if err != nil {
+				return err
+			}
+			if len(found) == 0 {
+				return store.ErrSuccessorGone
+			}
+			kept = found[0]
+			return s.store.TakeOver(s.ctx, missingID, kept)
+		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if len(found) == 0 {
-			return store.ErrSuccessorGone
-		}
-		kept = found[0]
-		return s.store.TakeOver(r.Context(), missingID, kept)
-	}
-	err := s.decide(take)
-	switch {
-	case isBusy(err):
-		return nil, &Error{Status: http.StatusConflict, Key: KeyBusy}
-	case errors.Is(err, store.ErrNotFound):
-		return nil, &Error{Status: http.StatusNotFound, Key: KeyNotFound}
-	case errors.Is(err, store.ErrSuccessorGone):
-		return nil, &Error{Status: http.StatusConflict, Key: KeySuccessorGone}
-	case err != nil:
-		return nil, err
-	}
-	return ResolveAnswer{Kept: copyOf(kept), Moved: []string{missingID}}, nil
+		return ResolveAnswer{Kept: copyOf(kept), Moved: []string{missingID}}, nil
+	})
 }
 
 // decide runs a change to songs and their files alone: as a decision of
 // the duplicates job (none beside it, no search), with no scan going.
 func (s *Server) decide(f func() error) error {
-	whileIdle := f
-	if s.setup.WhileIdle != nil {
-		whileIdle = func() error { return s.setup.WhileIdle(f) }
+	if s.duplicates == nil {
+		return s.whileIdle(f)
 	}
-	if s.duplicates != nil {
-		return s.duplicates.Decide(whileIdle)
+	return s.duplicates.Decide(func() error { return s.whileIdle(f) })
+}
+
+// whileIdle runs a change with no scan going.
+func (s *Server) whileIdle(f func() error) error {
+	change := func() error {
+		s.changing.Add(1)
+		defer s.changing.Add(-1)
+		// At an album's files, measuring has writes of its own under way. A
+		// change they are in the way of is refused then (measure.Aside).
+		if s.setup.Settle != nil && !s.measure.Status().AtFiles {
+			_ = s.measure.Aside(func() error { s.setup.Settle(); return nil })
+		}
+		return f()
 	}
-	return whileIdle()
+	if s.setup.WhileIdle == nil {
+		return change()
+	}
+	return s.setup.WhileIdle(change)
+}
+
+// fileGuard is whileIdle with no album being measured: for a change to
+// files that is a decision already, or needs to be none.
+func (s *Server) fileGuard(f func() error) error {
+	return s.whileIdle(func() error { return s.measure.Aside(f) })
 }
 
 // isBusy is a refusal of decide, or of a change that found a song being

@@ -6,16 +6,19 @@ package tags
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 // ReadVersion goes up whenever Parse reads a file differently, or what is
 // stored from it is worked out differently (2: Fold keeps Japanese and
-// other non-Latin marks, so song order titles change). A library read with
-// an older one has every file read again on its next scan, since an
-// unchanged file is otherwise never looked at twice.
-const ReadVersion = 2
+// other non-Latin marks, so song order titles change; 3: whether a file has
+// a title of its own; 4: numbers of a vinyl's side; 5: who the album artist's
+// first MusicBrainz id is). A library read with an
+// older one has every file read again on its next scan, since an unchanged
+// file is otherwise never looked at twice.
+const ReadVersion = 5
 
 // VariousArtistsMBID is MusicBrainz' "Various Artists", the album artist
 // of a compilation that names none.
@@ -60,12 +63,15 @@ type Track struct {
 
 	AlbumArtists       []Credit
 	DisplayAlbumArtist string
+	// The first of its MusicBrainz ids, see AlbumArtistByID.
+	albumArtistID string
 
 	Album        string
 	SortAlbum    string
 	AlbumVersion string
 
 	Track, Disc  int
+	TrackSide    string // "A1", for a number that is none; Track is 0 then
 	DiscSubtitle string
 
 	Date, OriginalDate, ReleaseDate    string
@@ -115,6 +121,7 @@ func Parse(raw map[string][]string) Track {
 	t.DisplayArtist = displayName(raw["ARTIST"], t.Artists)
 
 	t.Track, _ = numberAndTotal(get("TRACKNUMBER"))
+	t.TrackSide = vinylSide(get("TRACKNUMBER"))
 	t.Disc, _ = numberAndTotal(get("DISCNUMBER"))
 	t.DiscSubtitle = get("DISCSUBTITLE")
 
@@ -131,7 +138,7 @@ func Parse(raw map[string][]string) Track {
 	t.Moods = nonEmpty(raw["MOOD"])
 	t.ReleaseTypes = lowerAll(splitAll(append(append([]string{}, raw["RELEASETYPE"]...), raw["MUSICBRAINZ_ALBUMTYPE"]...), listSeparators))
 	t.Comment = get("COMMENT")
-	t.Lyrics = get("LYRICS")
+	t.Lyrics = lyricsOf(raw)
 	t.BPM = bpm(get("BPM"))
 	t.ExplicitStatus = explicitStatus(get("ITUNESADVISORY"))
 
@@ -143,6 +150,7 @@ func Parse(raw map[string][]string) Track {
 	t.Compilation = truthy(get("COMPILATION"))
 	t.AlbumArtists = credits(raw, "ALBUMARTISTS", "ALBUMARTIST", "ALBUMARTISTSORT", "MUSICBRAINZ_ALBUMARTISTID")
 	t.DisplayAlbumArtist = displayName(raw["ALBUMARTIST"], t.AlbumArtists)
+	t.albumArtistID = strings.ToLower(first(splitAll(raw["MUSICBRAINZ_ALBUMARTISTID"], listSeparators)))
 	if len(t.AlbumArtists) == 1 && t.AlbumArtists[0].MBID == VariousArtistsMBID {
 		t.Compilation = true
 	}
@@ -161,6 +169,25 @@ func Parse(raw map[string][]string) Track {
 
 	t.ReplayGain = replayGain(raw)
 	return t
+}
+
+// lyricsOf takes the other names lyrics go by where LYRICS is empty.
+// "LYRICS:ENG" is TagLib's form of an ID3 frame with a description.
+// ReadVersion did not go up for it: files read before get theirs when they
+// change, which is not worth reading every library again.
+func lyricsOf(raw map[string][]string) string {
+	if v := firstOf(raw, "LYRICS", "SYNCEDLYRICS", "UNSYNCEDLYRICS"); v != "" {
+		return v
+	}
+	var described []string
+	for key := range raw {
+		if strings.HasPrefix(key, "LYRICS:") {
+			described = append(described, key)
+		}
+	}
+	// Sorted, so that every scan takes the same one.
+	slices.Sort(described)
+	return firstOf(raw, described...)
 }
 
 // credits builds the artist list: the multi-valued tag (ARTISTS) wins over
@@ -214,6 +241,17 @@ func numberAndTotal(s string) (int, int) {
 	n, _ := strconv.Atoi(strings.TrimSpace(num))
 	t, _ := strconv.Atoi(strings.TrimSpace(total))
 	return max(n, 0), max(t, 0)
+}
+
+var side = regexp.MustCompile(`^([A-Z]{1,2}[0-9]{1,2}|[A-Z]|AA|BB)\s*(?:/\s*[0-9]*)?$`)
+
+// vinylSide is a track number that names the side of a record: "A1", "B",
+// "AA". "" for any other.
+func vinylSide(s string) string {
+	if m := side.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(s))); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 // yearOf takes the year from "1983", "1983-05-02" or "1983-05".
