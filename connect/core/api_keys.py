@@ -35,7 +35,7 @@ RETIRED = ("lastfm",)
 # runs, and an import-time constant would keep serving the old one until a
 # restart. None means "not resolved yet", '' means "resolved to nothing".
 _cache: dict[str, str | None] = {}
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 # Where in secrets.json a key lies: entered here, or lent by a paired server.

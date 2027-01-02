@@ -867,9 +867,7 @@ async def get_session(
         # A guest deployment's login needs no /config of its own (core/guest.py):
         # every session starts out on the stored API-key login, which is what
         # makes a restart or a new browser not a login form again.
-        existing = await registry.get_or_create(
-            x_connect_session or session or DEFAULT_SESSION_ID
-        )
+        existing = await registry.get_or_create(x_connect_session or session or DEFAULT_SESSION_ID)
     if existing is None:
         return SessionState("")
     guest.attach(existing)
@@ -895,9 +893,7 @@ async def require_authenticated_session(
         # ones connect has not met yet: create it here so a route behind
         # this dependency sees it authenticated, the way get_session()
         # would have. Nothing is created on a deployment without one.
-        existing = await registry.get_or_create(
-            x_connect_session or session or DEFAULT_SESSION_ID
-        )
+        existing = await registry.get_or_create(x_connect_session or session or DEFAULT_SESSION_ID)
         guest.attach(existing)
     if existing is None or not existing.authenticated:
         raise HTTPException(
